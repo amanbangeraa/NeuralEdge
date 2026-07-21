@@ -1,12 +1,15 @@
 """
 webcam_detect.py — Point your laptop camera at a handwritten digit,
-                   send it to the ECP5 FPGA, display the prediction.
+                   send it to the Basys3 FPGA, display the prediction.
+
+The FPGA accelerator expects exactly 1024 bytes (32x32) per inference.
+The image is resized to 32x32 (padded from 28x28 MNIST style) to match.
 
 Dependencies:
     pip install opencv-python pyserial numpy
 
 Usage:
-    python3 webcam_detect.py --port /dev/ttyUSB0
+    python3 webcam_detect.py --port COM3
 
 Controls (in the OpenCV window):
     SPACE  — capture current frame and run inference
@@ -25,8 +28,8 @@ import serial
 def preprocess(frame: np.ndarray) -> np.ndarray:
     """
     Crop the central 60% square, Otsu-threshold to get digit on black background
-    (MNIST style: white digit on black), resize to 28x28.
-    Returns uint8 array shape (784,).
+    (MNIST style: white digit on black), resize to 32x32.
+    Returns uint8 array shape (1024,) — matches FPGA pix_buf size.
     """
     h, w  = frame.shape[:2]
     side  = int(min(h, w) * 0.6)
@@ -37,16 +40,16 @@ def preprocess(frame: np.ndarray) -> np.ndarray:
     blur  = cv2.GaussianBlur(gray, (5, 5), 0)
     _, bw = cv2.threshold(blur, 0, 255,
                           cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    return cv2.resize(bw, (28, 28), interpolation=cv2.INTER_AREA).flatten().astype(np.uint8)
+    return cv2.resize(bw, (32, 32), interpolation=cv2.INTER_AREA).flatten().astype(np.uint8)
 
 
 def infer_fpga(ser: serial.Serial, pixels: np.ndarray) -> tuple[int, float, float]:
-    """Send 784 bytes to FPGA, receive 1 byte result.
+    """Send 1024 bytes to FPGA, receive 1 byte result.
     Returns (digit, total_ms, fpga_inference_ms).
-    UART TX cost: 784 bytes × 10 bits / baud (start+8data+stop).
+    UART TX cost: 1024 bytes × 10 bits / baud (start+8data+stop).
     """
-    uart_tx_ms = (784 * 10 / ser.baudrate) * 1000  # ~68 ms @ 115200
-    uart_rx_ms = (1   * 10 / ser.baudrate) * 1000  # ~0.09 ms
+    uart_tx_ms = (1024 * 10 / ser.baudrate) * 1000  # ~89 ms @ 115200
+    uart_rx_ms = (1    * 10 / ser.baudrate) * 1000  # ~0.09 ms
 
     ser.reset_input_buffer()
     t0 = time.perf_counter()
@@ -110,10 +113,10 @@ def main():
                         (10, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 255, 100), 3)
 
         # Small preview of exactly what gets sent to FPGA
-        preview = cv2.resize(pixels.reshape(28, 28), (280, 280),
+        preview = cv2.resize(pixels.reshape(32, 32), (256, 256),
                              interpolation=cv2.INTER_NEAREST)
         cv2.imshow("Camera", frame)
-        cv2.imshow("28x28 (what FPGA sees)", cv2.cvtColor(preview, cv2.COLOR_GRAY2BGR))
+        cv2.imshow("32x32 (what FPGA sees)", cv2.cvtColor(preview, cv2.COLOR_GRAY2BGR))
 
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"):

@@ -9,17 +9,30 @@ module top_basys3 #(
     input  wire       btnC,     // centre button = reset
     input  wire       RsRx,     // USB-UART RX (pin B18)
     output wire       RsTx,     // USB-UART TX (pin A18)
+    input  wire       JA1,      // PMOD JA1 - ESP32 TX -> FPGA RX
+    output wire       JA2,      // PMOD JA2 - FPGA TX -> ESP32 RX
     output wire [1:0] led       // LD0-LD1: 0=no human, 1=human detected
 );
     wire rst = btnC;
 
+    // UART RX from ESP32 (via PMOD JA1)
     wire [7:0] rx_data;
     wire       rx_valid;
 
     uart_rx #(.CLK_HZ(CLK_HZ), .BAUD(BAUD)) u_rx (
         .clk(clk), .rst(rst),
-        .rx_pin(RsRx),
+        .rx_pin(JA1),           // Use PMOD JA1 for ESP32 communication
         .rx_data(rx_data), .rx_valid(rx_valid)
+    );
+    
+    // Optional: USB-UART RX (for debugging via USB)
+    wire [7:0] usb_rx_data;
+    wire       usb_rx_valid;
+    
+    uart_rx #(.CLK_HZ(CLK_HZ), .BAUD(BAUD)) u_usb_rx (
+        .clk(clk), .rst(rst),
+        .rx_pin(RsRx),
+        .rx_data(usb_rx_data), .rx_valid(usb_rx_valid)
     );
 
     reg [7:0] pix_buf [0:1023];
@@ -52,19 +65,42 @@ module top_basys3 #(
     );
 
     reg [1:0] result_r;
-    reg       tx_start_r;
+    reg       tx_pending;
+
+    // Declare tx_busy wires before use in tx_start_r
+    wire tx_busy_esp32, tx_busy_usb;
+
+    // Fire tx_start for one cycle when done, wait for TX to be idle
+    wire tx_start_r = tx_pending && !tx_busy_esp32;
+
     always @(posedge clk) begin
-        tx_start_r <= 0;
-        if (done) begin result_r <= result; tx_start_r <= 1; end
+        if (rst) begin
+            tx_pending <= 0;
+            result_r   <= 0;
+        end else begin
+            if (done) begin
+                result_r   <= result;
+                tx_pending <= 1;
+            end else if (tx_pending && !tx_busy_esp32) begin
+                tx_pending <= 0;
+            end
+        end
     end
 
-    wire tx_busy;
-    uart_tx #(.CLK_HZ(CLK_HZ), .BAUD(BAUD)) u_tx (
+    uart_tx #(.CLK_HZ(CLK_HZ), .BAUD(BAUD)) u_tx_esp32 (
         .clk(clk), .rst(rst),
         .tx_data({6'b0, result_r}),
         .tx_start(tx_start_r),
-        .tx_busy(tx_busy),
-        .tx_pin(RsTx)
+        .tx_busy(tx_busy_esp32),
+        .tx_pin(JA2)            // Send to ESP32 via PMOD JA2
+    );
+
+    uart_tx #(.CLK_HZ(CLK_HZ), .BAUD(BAUD)) u_tx_usb (
+        .clk(clk), .rst(rst),
+        .tx_data({6'b0, result_r}),
+        .tx_start(tx_start_r),
+        .tx_busy(tx_busy_usb),
+        .tx_pin(RsTx)           // Also send to USB for debugging
     );
 
     assign led = result_r;

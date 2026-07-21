@@ -1,4 +1,4 @@
-// mlp_accel.v — MNIST MLP Accelerator (784->64->32->10)
+// mlp_accel.v — Thermal MLP Accelerator (1024->64->32->2)
 // Single file: MAC + FSM + weight BRAMs loaded via $readmemh
 //
 // Critical path fix
@@ -20,7 +20,7 @@ module weight_bram #(
     parameter HEX   = "hex/weight_l1.hex"
 )(
     input  wire                       clk,
-    input  wire [$clog2(DEPTH)-1:0]   addr,
+    input  wire [15:0]                addr,
     output reg  signed [15:0]         dout
 );
     (* ram_style = "block" *) reg signed [15:0] mem [0:DEPTH-1];
@@ -134,11 +134,11 @@ module mlp_accel (
     wire signed [15:0] w1_dout, w2_dout, w3_dout;
 
     weight_bram #(.DEPTH(L1_OUT*L1_IN), .HEX("hex/thermal/weight_l1.hex")) u_w1 (
-        .clk(clk), .addr(w_addr[16:0]), .dout(w1_dout));
+        .clk(clk), .addr(w_addr[15:0]), .dout(w1_dout));
     weight_bram #(.DEPTH(L2_OUT*L2_IN), .HEX("hex/thermal/weight_l2.hex")) u_w2 (
-        .clk(clk), .addr(w_addr[10:0]), .dout(w2_dout));
+        .clk(clk), .addr(w_addr[15:0]), .dout(w2_dout));
     weight_bram #(.DEPTH(L3_OUT*L3_IN), .HEX("hex/thermal/weight_l3.hex")) u_w3 (
-        .clk(clk), .addr(w_addr[8:0]),  .dout(w3_dout));
+        .clk(clk), .addr(w_addr[15:0]), .dout(w3_dout));
 
     // Select BRAM output based on current layer (registered)
     reg is_l1, is_l2;
@@ -191,7 +191,12 @@ module mlp_accel (
             end
     end
 
-    assign pix_addr = in_ctr[9:0];
+    // pix_addr pre-fetches one ahead to compensate for the 1-cycle
+    // registered read latency of pix_buf in top_basys3.
+    // During S_L1_MAC cycle N: in_ctr=N, pix_addr=N+1 → pix_data=pixel[N] arrives next cycle.
+    // We pre-fetch so that when MAC uses pix_data on cycle N, it gets pixel[N].
+    wire [9:0] pix_addr_next = (state == S_L1_MAC) ? in_ctr[9:0] + 10'd1 : in_ctr[9:0];
+    assign pix_addr = pix_addr_next;
 
     // ── FSM ───────────────────────────────────────────────────────────────────
     always @(posedge clk or posedge rst) begin
