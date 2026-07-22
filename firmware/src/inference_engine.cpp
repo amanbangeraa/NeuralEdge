@@ -2,8 +2,9 @@
 //  NeuralEdge ESP32 — inference_engine.cpp
 //  Backend-agnostic inference facade.
 //
-//  Routes inference to one of two backends selected at runtime:
-//    • FPGA   — Basys3 MLP accelerator over UART2 (default)
+//  Routes inference to the backend selected at runtime:
+//    • FPGA   — Basys3 MLP accelerator over UART2 (legacy descriptor path)
+//    • FPGA offload — runtime soft-NPU transport over UART2 + SPI
 //    • TFLite — TensorFlow Lite Micro (when ESP32_ENABLE_TFLITE)
 //
 //  The HTTP layer only ever calls the facade functions declared in
@@ -15,6 +16,7 @@
 #include "inference_engine.h"
 #include "config.h"
 #include "fpga_accel.h"
+#include "fpga_offload.h"
 #include "model_descriptor.h"
 
 #include <Arduino.h>
@@ -231,6 +233,7 @@ namespace tflite_backend {
 namespace fpga_backend {
     void init() {
         fpga_accel_init();
+        fpga_offload_init();
     }
 
     bool load_descriptor() {
@@ -411,7 +414,9 @@ const char* inference_engine_backend_name() {
 
 const char* inference_engine_model_info() { return s_model_info; }
 
-bool inference_engine_fpga_link_ready() { return fpga_accel_ready(); }
+bool inference_engine_fpga_link_ready() {
+    return fpga_accel_ready() || fpga_offload_ready();
+}
 
 void inference_engine_reset() {
     fpga_backend::reset();

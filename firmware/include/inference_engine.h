@@ -6,10 +6,11 @@
 //  NeuralEdge ESP32 — inference_engine.h
 //  Backend-agnostic inference facade.
 //
-//  The ESP32 can run inference on one of two backends:
-//    • FPGA   — offloads MLP inference to the Basys3 accelerator
-//               over UART2. "Loading a model" = storing a JSON
-//               descriptor (input size, quantization, labels).
+//  The ESP32 can run inference on these backends:
+//    • FPGA   — legacy baked-weight Basys3 accelerator over UART2.
+//               "Loading a model" = storing a JSON descriptor
+//               (input size, quantization, labels).
+//    • FPGA offload — runtime soft-NPU transport over UART2 + SPI.
 //    • TFLite — runs a .tflite model locally via TensorFlow Lite
 //               Micro. Only compiled in when ESP32_ENABLE_TFLITE
 //               is defined in config.h.
@@ -25,9 +26,10 @@
 
 // Which backend is active (or none).
 enum InferenceBackendId {
-    BACKEND_NONE   = 0,
-    BACKEND_FPGA   = 1,
-    BACKEND_TFLITE = 2,
+    BACKEND_NONE         = 0,
+    BACKEND_FPGA         = 1,
+    BACKEND_TFLITE       = 2,
+    BACKEND_FPGA_OFFLOAD = 3,
 };
 
 struct InferenceResult {
@@ -81,7 +83,7 @@ const char* inference_engine_backend_name();
 // (input shape, output shape, dtype, param count / descriptor info)
 const char* inference_engine_model_info();
 
-// Returns true if the FPGA UART link is initialised.
+// Returns true if either FPGA transport is initialised.
 bool inference_engine_fpga_link_ready();
 
 // Free all backend resources (call before loading a new model).
