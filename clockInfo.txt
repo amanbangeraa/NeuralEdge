@@ -1,6 +1,6 @@
 -------------------------------------
 | Tool Version : Vivado v.2024.2
-| Date         : Mon Jul 20 09:46:41 2026
+| Date         : Wed Jul 22 22:50:27 2026
 | Host         : LAPTOP-FDGLNDIG
 | Design       : design_1
 | Device       : xc7a35t-cpg236-1--

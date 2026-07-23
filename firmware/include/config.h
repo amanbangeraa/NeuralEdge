@@ -17,7 +17,7 @@
 // --- Wi-Fi credentials ---
 #define WIFI_SSID       "JustWhyy-Fi"
 #define WIFI_PASSWORD   "3.1415926"
-#define WIFI_TIMEOUT_MS 10000
+#define WIFI_TIMEOUT_MS 30000
 
 // Fallback AP (when no STA connection)
 #define AP_SSID         "NeuralEdge"
@@ -63,6 +63,9 @@
 #define FPGA_UART_TX_PIN   25      // ESP32 TX -> FPGA RX
 #define FPGA_UART_RX_PIN   26      // ESP32 RX <- FPGA TX
 #define FPGA_UART_BAUD     2000000
+// Baud rate for the runtime NPU path (top_npu.v). Change FPGA_UART_BAUD
+// to this value after re-flashing the Basys3 with top_npu bitstream.
+#define FPGA_NPU_UART_BAUD 2000000
 #define FPGA_UART_BUF_SIZE 4096
 
 #define FPGA_SPI_HOST      HSPI_HOST
