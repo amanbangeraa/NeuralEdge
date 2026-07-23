@@ -1,0 +1,128 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html, body, #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #252A36;
+    border-radius: 3px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #363D50;
+  }
+
+  ::selection {
+    background: #5E9BFF33;
+    color: #E4E8F0;
+  }
+}
+
+@layer components {
+  .ne-panel {
+    @apply bg-bg-surface border-r border-border;
+  }
+
+  .ne-card {
+    @apply bg-bg-raised rounded-lg border border-border p-3;
+  }
+
+  .ne-btn {
+    @apply inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-sm font-medium
+           transition-all duration-100 cursor-pointer select-none;
+  }
+
+  .ne-btn-primary {
+    @apply ne-btn bg-accent text-text-inverse hover:bg-accent-hover active:bg-accent-pressed;
+  }
+
+  .ne-btn-ghost {
+    @apply ne-btn text-text-secondary hover:text-text-primary hover:bg-bg-raised;
+  }
+
+  .ne-btn-danger {
+    @apply ne-btn bg-error/20 text-error hover:bg-error/30;
+  }
+
+  .ne-input {
+    @apply bg-bg-raised border border-border rounded px-3 py-1.5 text-sm text-text-primary
+           placeholder:text-text-muted focus:outline-none focus:border-accent/60
+           transition-colors duration-100;
+  }
+
+  .ne-label {
+    @apply text-xs text-text-secondary font-medium uppercase tracking-wide;
+  }
+
+  .ne-tab {
+    @apply px-3 py-1.5 text-sm text-text-secondary cursor-pointer select-none
+           hover:text-text-primary transition-colors duration-100 border-b-2 border-transparent;
+  }
+
+  .ne-tab-active {
+    @apply text-text-primary border-accent;
+  }
+
+  .status-dot {
+    @apply inline-block w-2 h-2 rounded-full;
+  }
+
+  .status-connected { @apply bg-success; }
+  .status-disconnected { @apply bg-text-muted; }
+  .status-warning { @apply bg-warning; }
+  .status-error { @apply bg-error; }
+  .status-fpga { @apply bg-fpga; }
+}
+
+/* CodeMirror overrides */
+.cm-editor {
+  height: 100%;
+  font-family: 'JetBrains Mono', 'Fira Code', monospace;
+  font-size: 13px;
+}
+
+.cm-editor.cm-focused {
+  outline: none;
+}
+
+.cm-scroller {
+  overflow: auto;
+}
+
+/* Build pipeline animation */
+@keyframes stepFill {
+  from { width: 0% }
+  to   { width: 100% }
+}
+
+.build-step-running::after {
+  content: '';
+  animation: stepFill 2s linear infinite;
+}
+
+/* Toast slide animation */
+@keyframes toastSlide {
+  from { transform: translateY(100%); opacity: 0; }
+  to   { transform: translateY(0); opacity: 1; }
+}
+
+.toast-enter {
+  animation: toastSlide 150ms ease-out;
+}

@@ -5,8 +5,10 @@
 
 #include "http_server.h"
 #include "config.h"
-#include "inference_engine.h"
 #include "model_descriptor.h"
+#include "ne_api/sdk_api.h"
+#include "ne_device/device_status.h"
+#include "ne_runtime/runtime_manager.h"
 
 #include <Arduino.h>
 #include <LittleFS.h>
@@ -177,14 +179,17 @@ static void handle_root(AsyncWebServerRequest* req) {
 // GET /status
 // -----------------------------------------------------------
 static void handle_status(AsyncWebServerRequest* req) {
+    DeviceStatusSnapshot status{};
+    device_status_read(&status);
+
     StaticJsonDocument<384> doc;
-    doc["ok"]            = true;
-    doc["model_ready"]   = inference_engine_ready();
-    doc["model_info"]    = inference_engine_model_info();
-    doc["active_backend"]= inference_engine_backend_name();
-    doc["fpga_link"]     = inference_engine_fpga_link_ready();
-    doc["free_heap"]     = (int)ESP.getFreeHeap();
-    doc["uptime_s"]      = (int)(millis() / 1000);
+    doc["ok"]             = status.ok;
+    doc["model_ready"]    = status.model_ready;
+    doc["model_info"]     = status.model_info;
+    doc["active_backend"] = status.active_backend;
+    doc["fpga_link"]      = status.fpga_link;
+    doc["free_heap"]      = (int)status.free_heap;
+    doc["uptime_s"]       = (int)status.uptime_s;
 
     char buf[384];
     serializeJson(doc, buf);
@@ -195,9 +200,7 @@ static void handle_status(AsyncWebServerRequest* req) {
 // DELETE /model
 // -----------------------------------------------------------
 static void handle_delete_model(AsyncWebServerRequest* req) {
-    inference_engine_reset();
-    if (LittleFS.exists(MODEL_PATH)) LittleFS.remove(MODEL_PATH);
-    descriptor_delete();
+    runtime_manager_remove_active_model();
     sendJson(req, 200, R"({"ok":true,"message":"Model deleted"})");
 }
 
@@ -244,12 +247,12 @@ static void handle_upload_file(AsyncWebServerRequest* req,
             return;
         }
 
-        if (inference_engine_load(MODEL_PATH)) {
+        if (runtime_manager_load_model(MODEL_PATH)) {
             s_upload_ok = true;
             StaticJsonDocument<256> doc;
             doc["ok"]         = true;
             doc["message"]    = "Model loaded successfully";
-            doc["model_info"] = inference_engine_model_info();
+            doc["model_info"] = runtime_manager_model_info();
             doc["size_bytes"] = (int)total;
             char buf[256];
             serializeJson(doc, buf);
@@ -284,14 +287,14 @@ static void handle_upload(AsyncWebServerRequest* req) {
             return;
         }
 
-        bool ok = inference_engine_save_descriptor(g_descriptor_buf,
-                                                    g_descriptor_len);
+        bool ok = runtime_manager_install_descriptor(g_descriptor_buf,
+                                                     g_descriptor_len);
         if (ok) {
             StaticJsonDocument<256> doc;
             doc["ok"]         = true;
             doc["message"]    = "FPGA descriptor loaded";
             doc["backend"]    = "fpga";
-            doc["model_info"] = inference_engine_model_info();
+            doc["model_info"] = runtime_manager_model_info();
             char buf[256];
             serializeJson(doc, buf);
             sendJson(req, 200, buf);
@@ -357,18 +360,19 @@ static void handle_infer(AsyncWebServerRequest* req) {
         return;
     }
 
-    if (!inference_engine_ready()) {
+    if (!runtime_manager_ready()) {
         sendJson(req, 503,
                  R"({"ok":false,"message":"No model loaded"})");
         return;
     }
 
-    InferenceResult r = inference_engine_run(g_infer_buf, g_infer_len);
+    RuntimeRunRequest run_req{g_infer_buf, g_infer_len};
+    InferenceResult r = runtime_manager_run(&run_req);
 
     StaticJsonDocument<512> doc;
     doc["ok"]         = r.ok;
     doc["latency_us"] = (int)r.latency_us;
-    doc["backend"]    = inference_engine_backend_name();
+    doc["backend"]    = runtime_manager_backend_name();
 
     if (r.ok) {
         doc["class_id"]   = r.class_id;
@@ -452,6 +456,8 @@ void http_server_start() {
               handle_infer,             // final handler — runs inference, sends response
               nullptr,                  // no multipart upload handler
               handle_infer_body);       // raw body handler (float32 input)
+
+    sdk_api_register_routes(server);
 
     // 404
     server.onNotFound([](AsyncWebServerRequest* req) {

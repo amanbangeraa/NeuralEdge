@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NeuralEdge Studio — Edge AI Platform IDE</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="ide-container">
+
+    <!-- ── Titlebar / Menu ──────────────────────────────────────────────── -->
+    <header class="ide-titlebar">
+      <div class="brand-title">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
+        </svg>
+        NeuralEdge <span>Studio</span>
+      </div>
+
+      <div class="menu-bar" id="menuBar">
+        <div class="menu-item-wrap">
+          <span class="menu-item" onclick="toggleMenu('menuFile')">File</span>
+          <div class="menu-dropdown" id="menuFile">
+            <div class="menu-action" onclick="newFile()">New File<span>Ctrl+N</span></div>
+            <div class="menu-action" onclick="saveCurrentFile()">Save<span>Ctrl+S</span></div>
+            <div class="menu-sep"></div>
+            <div class="menu-action" onclick="closeActiveTab()">Close Tab<span>Ctrl+W</span></div>
+          </div>
+        </div>
+        <div class="menu-item-wrap">
+          <span class="menu-item" onclick="toggleMenu('menuEdit')">Edit</span>
+          <div class="menu-dropdown" id="menuEdit">
+            <div class="menu-action" onclick="editorExecCmd('undo')">Undo<span>Ctrl+Z</span></div>
+            <div class="menu-action" onclick="editorExecCmd('redo')">Redo<span>Ctrl+Y</span></div>
+            <div class="menu-sep"></div>
+            <div class="menu-action" onclick="editorExecCmd('selectAll')">Select All<span>Ctrl+A</span></div>
+          </div>
+        </div>
+        <div class="menu-item-wrap">
+          <span class="menu-item" onclick="toggleMenu('menuView')">View</span>
+          <div class="menu-dropdown" id="menuView">
+            <div class="menu-action" onclick="toggleSidebarVisible()">Toggle Sidebar<span>Ctrl+B</span></div>
+            <div class="menu-action" onclick="toggleBottomPanel()">Toggle Terminal<span>Ctrl+`</span></div>
+            <div class="menu-sep"></div>
+            <div class="menu-action" onclick="openToolchainTab()">Toolchain Manager<span>Ctrl+Shift+T</span></div>
+            <div class="menu-sep"></div>
+            <div class="menu-action" onclick="increaseFontSize()">Zoom In<span>Ctrl++</span></div>
+            <div class="menu-action" onclick="decreaseFontSize()">Zoom Out<span>Ctrl+-</span></div>
+          </div>
+        </div>
+        <div class="menu-item-wrap">
+          <span class="menu-item" onclick="toggleMenu('menuRun')">Run</span>
+          <div class="menu-dropdown" id="menuRun">
+            <div class="menu-action" onclick="runCurrentFile()">Run File<span>F5</span></div>
+            <div class="menu-action" onclick="runInTerminal()">Run in Terminal<span>Ctrl+F5</span></div>
+          </div>
+        </div>
+        <div class="menu-item-wrap">
+          <span class="menu-item" onclick="toggleMenu('menuDevice')">Device</span>
+          <div class="menu-dropdown" id="menuDevice">
+            <div class="menu-action" onclick="toggleConnect()">Connect / Disconnect</div>
+            <div class="menu-action" onclick="switchPanelTab('profiler')">View Profiler</div>
+            <div class="menu-action" onclick="switchPanelTab('models')">View Models</div>
+            <div class="menu-action" onclick="switchPanelTab('fpga')">FPGA Utilization</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="titlebar-right">
+        <button class="btn-blue" id="deployHeaderBtn" style="padding:4px 12px; font-size:11px; display:inline-flex; align-items:center; gap:6px;" onclick="triggerDeploy()">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          Deploy (F5)
+        </button>
+        <span id="saveIndicator" class="save-indicator"></span>
+        <span style="font-size:11px;color:var(--text-muted)" id="workspaceLabel">Workspace: NeuralEdge</span>
+      </div>
+    </header>
+
+    <!-- ── Main Workspace ───────────────────────────────────────────────── -->
+    <div class="ide-body" id="ideBody">
+
+      <!-- Activity Bar -->
+      <nav class="activity-bar">
+        <div class="activity-icon active" id="act-explorer" title="Explorer (Ctrl+Shift+E)" onclick="switchSidebar('explorer',this)">
+          <svg viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>
+        </div>
+        <div class="activity-icon" id="act-aistudio" title="AI Model Studio" onclick="switchSidebar('aistudio',this)">
+          <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8z"/><circle cx="12" cy="12" r="3"/><path d="M12 6v2m0 8v2m-6-6h2m8 0h2"/></svg>
+        </div>
+        <div class="activity-icon" id="act-training" title="Training & Quantization" onclick="switchSidebar('training',this)">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+        </div>
+        <div class="activity-icon" id="act-search" title="Search (Ctrl+Shift+F)" onclick="switchSidebar('search',this)">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </div>
+        <div class="activity-icon" id="act-models" title="Model Registry" onclick="switchSidebar('models',this)">
+          <svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+        </div>
+        <div class="activity-icon" id="act-device" title="Device Manager" onclick="switchSidebar('device',this)">
+          <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+        </div>
+        <div class="activity-icon" id="act-telemetry" title="Telemetry & Profiler" onclick="switchSidebar('telemetry',this)">
+          <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        </div>
+        <div class="activity-icon" id="act-logs" title="System Logs" onclick="switchSidebar('logs',this)">
+          <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg>
+        </div>
+        <div class="activity-icon" id="act-toolchains" title="Toolchain Manager" onclick="switchSidebar('toolchains',this)">
+          <svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+        </div>
+        <!-- bottom icons -->
+        <div class="activity-icon activity-bottom" title="Settings" onclick="switchSidebar('settings',this)">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </div>
+      </nav>
+
+      <!-- ── Sidebar ──────────────────────────────────────────────────── -->
+      <aside class="sidebar-panel" id="sidebarPanel">
+
+        <!-- Explorer -->
+        <div class="sidebar-view" id="view-explorer">
+          <div class="sidebar-header">
+            <span>Explorer</span>
+            <div class="sidebar-actions">
+              <button class="icon-btn" title="New File" onclick="newFile()">
+                <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+              </button>
+              <button class="icon-btn" title="New Folder" onclick="newFolder()">
+                <svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+              </button>
+              <button class="icon-btn" title="Refresh Workspace" onclick="buildFileTree()">
+                <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+              <button class="icon-btn" title="Collapse Folders" onclick="collapseAllFolders()">
+                <svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="10" y1="14" x2="3" y2="21"/><line x1="21" y1="3" x2="14" y2="10"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="file-tree" id="fileTree">
+            <div class="tree-loading">Loading workspace…</div>
+          </div>
+        </div>
+
+        <!-- AI Model Studio View -->
+        <div class="sidebar-view hidden" id="view-aistudio">
+          <div class="sidebar-header">
+            <span>AI Model Studio</span>
+            <button class="icon-btn" title="Inspect Model" onclick="parseActiveModel()">
+              <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+          </div>
+          <div style="padding:12px; font-size:12px;" id="aiStudioContent">
+            <div style="font-weight:600; color:var(--text-bright); margin-bottom:4px;" id="ai-model-name">model_thermal_int8.tflite</div>
+            <div style="font-size:10px; color:var(--accent-cyan); margin-bottom:12px;" id="ai-model-format">TFLite (INT8 Quantized) • 142.8 KB</div>
+            
+            <div class="prof-row"><span class="prof-label">Input Shape</span><span class="prof-val" id="ai-in-shape">[1, 24, 32, 1]</span></div>
+            <div class="prof-row"><span class="prof-label">Output Shape</span><span class="prof-val" id="ai-out-shape">[1, 5]</span></div>
+            <div class="prof-row"><span class="prof-label">Est. Latency</span><span class="prof-val" id="ai-latency">1.42 ms</span></div>
+            <div class="prof-row"><span class="prof-label">Est. FPS</span><span class="prof-val" id="ai-fps">704 FPS</span></div>
+            <div class="prof-row"><span class="prof-label">FPGA BRAM</span><span class="prof-val" id="ai-bram">18% (12 / 65)</span></div>
+            <div class="prof-row"><span class="prof-label">FPGA DSP</span><span class="prof-val" id="ai-dsp">25% (22 / 90)</span></div>
+            
+            <div style="margin-top:12px; margin-bottom:6px; font-weight:600; font-size:11px; color:var(--text-muted);">ACCELERATED OPERATORS</div>
+            <div style="display:flex; flex-direction:column; gap:4px; margin-bottom:14px;" id="ai-layer-list">
+              <div style="display:flex; justify-content:space-between; background:var(--bg-card); padding:4px 6px; border-radius:4px; font-size:10px;">
+                <span>Conv2D (INT8)</span><span style="color:var(--accent-green)">Basys3 NPU</span>
+              </div>
+              <div style="display:flex; justify-content:space-between; background:var(--bg-card); padding:4px 6px; border-radius:4px; font-size:10px;">
+                <span>MaxPool2D</span><span style="color:var(--accent-green)">Basys3 NPU</span>
+              </div>
+              <div style="display:flex; justify-content:space-between; background:var(--bg-card); padding:4px 6px; border-radius:4px; font-size:10px;">
+                <span>Dense / GEMM</span><span style="color:var(--accent-green)">Basys3 NPU</span>
+              </div>
+              <div style="display:flex; justify-content:space-between; background:var(--bg-card); padding:4px 6px; border-radius:4px; font-size:10px;">
+                <span>Softmax</span><span style="color:var(--accent-amber)">ESP32 CPU</span>
+              </div>
+            </div>
+            
+            <button class="btn-blue" style="width:100%; margin-bottom:6px;" onclick="runQuantization()">⚡ Run INT8 Quantizer</button>
+            <button class="btn-ghost" style="width:100%;" onclick="triggerDeploy()">🚀 One-Click Deploy</button>
+          </div>
+        </div>
+
+        <!-- Training & Quantization View -->
+        <div class="sidebar-view hidden" id="view-training">
+          <div class="sidebar-header"><span>Training &amp; Quantization</span></div>
+          <div style="padding:12px; font-size:12px;">
+            <div class="prof-row"><span class="prof-label">Epoch</span><span class="prof-val">45 / 50</span></div>
+            <div class="prof-row"><span class="prof-label">Train Accuracy</span><span class="prof-val" style="color:var(--accent-green)">98.4%</span></div>
+            <div class="prof-row"><span class="prof-label">Loss</span><span class="prof-val">0.0421</span></div>
+            <div class="prof-row"><span class="prof-label">Val Loss</span><span class="prof-val">0.0512</span></div>
+            
+            <div style="margin-top:12px; margin-bottom:6px; font-weight:600; font-size:11px; color:var(--text-muted);">POST-TRAINING QUANTIZATION</div>
+            <label class="toggle-row" style="font-size:11px; margin-bottom:8px;">
+              <input type="checkbox" checked> INT8 Per-Channel Quantization
+            </label>
+            <label class="toggle-row" style="font-size:11px; margin-bottom:12px;">
+              <input type="checkbox" checked> Calibrate with 100 samples
+            </label>
+            <button class="btn-blue" style="width:100%; margin-bottom:6px;" onclick="execQuickCmd('python3 training/train.py')">▶ Start Training Run</button>
+          </div>
+        </div>
+
+        <!-- Multi-Channel Logs View -->
+        <div class="sidebar-view hidden" id="view-logs">
+          <div class="sidebar-header">
+            <span>System Logs</span>
+            <select id="logChannelSelect" style="background:var(--bg-dark); border:1px solid var(--border-color); color:var(--text-bright); font-size:10px; border-radius:3px; padding:2px 4px;" onchange="loadSystemLogs(this.value)">
+              <option value="all">All Channels</option>
+              <option value="firmware">Firmware</option>
+              <option value="runtime">Runtime</option>
+              <option value="fpga">FPGA</option>
+              <option value="compiler">Compiler</option>
+              <option value="deploy">Deployment</option>
+            </select>
+          </div>
+          <div style="padding:8px; font-family:monospace; font-size:10px; overflow-y:auto; flex:1;" id="systemLogList">
+            <div style="color:var(--text-muted)">Loading logs…</div>
+          </div>
+        </div>
+
+        <!-- Search -->
+        <div class="sidebar-view hidden" id="view-search">
+          <div class="sidebar-header"><span>Search</span></div>
+          <div class="search-panel">
+            <input id="searchInput" class="search-input" placeholder="Search in files…" oninput="doSearch(this.value)">
+            <div id="searchResults" class="search-results"></div>
+          </div>
+        </div>
+
+        <!-- Models -->
+        <div class="sidebar-view hidden" id="view-models">
+          <div class="sidebar-header">
+            <span>Model Manager</span>
+            <button class="icon-btn" onclick="refreshModels()" title="Refresh">
+              <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+          </div>
+          <div id="modelsList" class="models-list">
+            <div class="tree-loading">Connect a device to see models.</div>
+          </div>
+        </div>
+
+        <!-- Device -->
+        <div class="sidebar-view hidden" id="view-device">
+          <div class="sidebar-header"><span>Device Manager</span></div>
+          <div class="device-panel">
+            <div class="device-status">
+              <span class="device-label">Target Device</span>
+              <span class="badge badge-disconnected" id="deviceBadge">Disconnected</span>
+            </div>
+            <label class="field-label">Device IP</label>
+            <input type="text" id="devIp" class="input-ip" value="192.168.1.100" placeholder="192.168.x.x">
+            <button class="btn-blue" id="devConnectBtn" onclick="toggleConnect()">Connect Target</button>
+            <div class="device-info-grid" id="deviceInfoGrid" style="display:none">
+              <div class="di-row"><span class="di-label">Backend</span><span class="di-val" id="di-backend">—</span></div>
+              <div class="di-row"><span class="di-label">Free Heap</span><span class="di-val" id="di-heap">—</span></div>
+              <div class="di-row"><span class="di-label">Last Latency</span><span class="di-val" id="di-latency">—</span></div>
+              <div class="di-row"><span class="di-label">FPGA Link</span><span class="di-val" id="di-fpga">—</span></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Telemetry & Profiler -->
+        <div class="sidebar-view hidden" id="view-telemetry">
+          <div class="sidebar-header">
+            <span>Telemetry & Profiler</span>
+            <button class="icon-btn" title="Refresh Telemetry" onclick="refreshTelemetry()">
+              <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+          </div>
+          <div style="padding:12px;" id="telemetrySidebarContent">
+            <div class="prof-row"><span class="prof-label">Status</span><span class="prof-val" id="ts-status">Listening</span></div>
+            <div class="prof-row"><span class="prof-label">Backend</span><span class="prof-val" id="ts-backend">FPGA Accelerator</span></div>
+            <div class="prof-row"><span class="prof-label">FPGA Link</span><span class="prof-val" id="ts-fpga">UP</span></div>
+            <div class="prof-row"><span class="prof-label">Free Heap</span><span class="prof-val" id="ts-heap">142 KB</span></div>
+            <div class="prof-row"><span class="prof-label">Last Latency</span><span class="prof-val" id="ts-latency">1.42 ms</span></div>
+          </div>
+        </div>
+
+        <!-- Toolchain Manager Sidebar View -->
+        <div class="sidebar-view hidden" id="view-toolchains">
+          <div class="sidebar-header">
+            <span>Toolchain Subsystem</span>
+            <button class="icon-btn" title="Refresh Toolchains" onclick="loadToolchains()">
+              <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+          </div>
+          <div style="padding:12px;">
+            <p style="font-size:11px;color:var(--text-muted);margin-bottom:10px;">Cross-platform discovery, validation, and configuration for languages, embedded SDKs, compilers, and FPGA tools.</p>
+            <button class="btn btn-primary" style="width:100%;font-size:12px;padding:6px;" onclick="openToolchainTab()">Open Toolchain Manager</button>
+            <div id="sidebarToolchainList" style="margin-top:12px;"></div>
+          </div>
+        </div>
+
+        <!-- Settings -->
+        <div class="sidebar-view hidden" id="view-settings">
+          <div class="sidebar-header"><span>Settings</span></div>
+          <div class="settings-panel">
+            <label class="field-label">Editor Font Size</label>
+            <div class="font-size-ctrl">
+              <button class="btn-sub" onclick="decreaseFontSize()">−</button>
+              <span id="fontSizeLabel">13px</span>
+              <button class="btn-sub" onclick="increaseFontSize()">+</button>
+            </div>
+            <label class="field-label" style="margin-top:14px">Word Wrap</label>
+            <label class="toggle-row">
+              <input type="checkbox" id="wordWrapToggle" onchange="toggleWordWrap(this.checked)"> Word Wrap
+            </label>
+            <label class="field-label" style="margin-top:14px">Line Numbers</label>
+            <label class="toggle-row">
+              <input type="checkbox" id="lineNumToggle" checked onchange="toggleLineNumbers(this.checked)"> Show Line Numbers
+            </label>
+          </div>
+        </div>
+
+      </aside>
+
+      <!-- ── Editor Area ──────────────────────────────────────────────── -->
+      <main class="workspace-canvas" id="workspaceCanvas">
+        <div class="editor-section">
+
+          <!-- Tab bar -->
+          <div class="tab-bar" id="tabBar">
+            <div class="tab-spacer"></div>
+            <div class="tab" id="tab-studio" onclick="selectTab('studio')">
+              <span>Inference Studio</span>
+            </div>
+            <div class="tab" id="tab-toolchains" onclick="selectTab('toolchains')">
+              <span>🛠 Toolchain Manager</span>
+            </div>
+          </div>
+
+          <!-- Editor body -->
+          <div class="editor-body" id="editorBody">
+
+            <!-- Welcome / empty state -->
+            <div class="welcome-screen" id="welcomeScreen">
+              <div class="welcome-inner" style="max-width:720px; text-align:center;">
+                <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="1.5"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+                <h2 style="font-size:22px; font-weight:700; margin:8px 0 4px 0; color:var(--text-bright);">NeuralEdge Studio</h2>
+                <p style="color:var(--text-muted); font-size:12px; margin-bottom:16px;">Embedded Edge AI IDE for ESP32 + Basys3 FPGA Accelerator</p>
+                
+                <div class="welcome-actions" style="margin-bottom:20px;">
+                  <button class="btn-blue" onclick="newFile()">New File</button>
+                  <button class="btn-ghost" onclick="switchSidebar('explorer', document.getElementById('act-explorer'))">Open Explorer</button>
+                  <button class="btn-ghost" onclick="triggerDeploy()">🚀 One-Click Deploy (F5)</button>
+                </div>
+
+                <div style="font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.8px; color:var(--accent-cyan); margin-bottom:12px; text-align:left;">START FROM A PROJECT TEMPLATE</div>
+                <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:12px; text-align:left; margin-bottom:20px;">
+                  <div style="background:var(--bg-card); border:1px solid var(--border-color); border-radius:6px; padding:12px; cursor:pointer; transition:all 0.2s ease;" onclick="createProjectFromTemplate('object_detection')">
+                    <div style="font-weight:600; font-size:12px; color:var(--text-bright); margin-bottom:4px;">📷 Object Detection</div>
+                    <div style="font-size:10px; color:var(--text-muted);">ESP32-CAM + Basys3 NPU core model pipeline</div>
+                  </div>
+                  <div style="background:var(--bg-card); border:1px solid var(--border-color); border-radius:6px; padding:12px; cursor:pointer; transition:all 0.2s ease;" onclick="createProjectFromTemplate('face_recognition')">
+                    <div style="font-weight:600; font-size:12px; color:var(--text-bright); margin-bottom:4px;">👤 Face Recognition</div>
+                    <div style="font-size:10px; color:var(--text-muted);">Dual-stage FaceNet INT8 inference</div>
+                  </div>
+                  <div style="background:var(--bg-card); border:1px solid var(--border-color); border-radius:6px; padding:12px; cursor:pointer; transition:all 0.2s ease;" onclick="createProjectFromTemplate('gesture_recognition')">
+                    <div style="font-weight:600; font-size:12px; color:var(--text-bright); margin-bottom:4px;">✋ Gesture Recognition</div>
+                    <div style="font-size:10px; color:var(--text-muted);">IMU / Sensor stream real-time classification</div>
+                  </div>
+                  <div style="background:var(--bg-card); border:1px solid var(--border-color); border-radius:6px; padding:12px; cursor:pointer; transition:all 0.2s ease;" onclick="createProjectFromTemplate('wake_word')">
+                    <div style="font-weight:600; font-size:12px; color:var(--text-bright); margin-bottom:4px;">🗣️ Wake Word Detect</div>
+                    <div style="font-size:10px; color:var(--text-muted);">Audio Spectrogram NPU acceleration</div>
+                  </div>
+                  <div style="background:var(--bg-card); border:1px solid var(--border-color); border-radius:6px; padding:12px; cursor:pointer; transition:all 0.2s ease;" onclick="createProjectFromTemplate('industrial')">
+                    <div style="font-weight:600; font-size:12px; color:var(--text-bright); margin-bottom:4px;">🏭 Industrial Monitor</div>
+                    <div style="font-size:10px; color:var(--text-muted);">Thermal sensor ML anomaly detection</div>
+                  </div>
+                  <div style="background:var(--bg-card); border:1px solid var(--border-color); border-radius:6px; padding:12px; cursor:pointer; transition:all 0.2s ease;" onclick="createProjectFromTemplate('custom')">
+                    <div style="font-weight:600; font-size:12px; color:var(--text-bright); margin-bottom:4px;">🛠️ Custom Project</div>
+                    <div style="font-size:10px; color:var(--text-muted);">Blank ESP32 + Basys3 workspace</div>
+                  </div>
+                </div>
+
+                <div class="welcome-shortcuts">
+                  <div><kbd>Ctrl+N</kbd> New file</div>
+                  <div><kbd>Ctrl+S</kbd> Save</div>
+                  <div><kbd>Ctrl+`</kbd> Toggle terminal</div>
+                  <div><kbd>F5</kbd> One-Click Deploy</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Code Editors Container -->
+            <div class="editors-container" id="editorsContainer" style="display:none"></div>
+
+            <!-- Toolchain Subsystem View Container -->
+            <div id="toolchainsContainer" style="display:none; padding:20px; overflow-y:auto; flex:1; height:100%; box-sizing:border-box;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:20px;">
+                <div>
+                  <h2 style="margin:0; font-size:18px; color:var(--text-bright);">NeuralEdge Toolchain Subsystem Manager</h2>
+                  <p style="margin:4px 0 0 0; font-size:12px; color:var(--text-muted);">
+                    Automatic discovery, cross-platform installation, validation, and environment integration for languages, embedded SDKs, compilers, FPGA suites, and build tools.
+                  </p>
+                </div>
+                <div style="display:flex; gap:8px;">
+                  <button class="btn btn-secondary" onclick="loadToolchains()">
+                    <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;margin-right:4px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                    Refresh & Detect
+                  </button>
+                  <button class="btn btn-primary" onclick="exportToolchainEnv()">
+                    Export Environment Variables
+                  </button>
+                </div>
+              </div>
+
+              <!-- Toolchain Filters & Metrics -->
+              <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:12px; margin-bottom:20px;">
+                <div class="card" style="padding:12px; display:flex; align-items:center; gap:12px;">
+                  <div style="font-size:24px; color:var(--accent-blue);" id="tc-metric-installed">0</div>
+                  <div>
+                    <div style="font-size:12px; font-weight:600; color:var(--text-bright);">Installed</div>
+                    <div style="font-size:10px; color:var(--text-muted);">Ready to use</div>
+                  </div>
+                </div>
+                <div class="card" style="padding:12px; display:flex; align-items:center; gap:12px;">
+                  <div style="font-size:24px; color:var(--accent-muted);" id="tc-metric-notinstalled">0</div>
+                  <div>
+                    <div style="font-size:12px; font-weight:600; color:var(--text-bright);">Not Installed</div>
+                    <div style="font-size:10px; color:var(--text-muted);">Available for setup</div>
+                  </div>
+                </div>
+                <div class="card" style="padding:12px; display:flex; align-items:center; gap:12px;">
+                  <div style="font-size:24px; color:var(--accent-red);" id="tc-metric-broken">0</div>
+                  <div>
+                    <div style="font-size:12px; font-weight:600; color:var(--text-bright);">Broken / Errors</div>
+                    <div style="font-size:10px; color:var(--text-muted);">Requires repair</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Toolchains Grid -->
+              <div id="toolchainsListGrid" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap:16px;"></div>
+            </div>
+
+            <!-- Inference Studio -->
+            <div class="studio-grid" id="studioCards" style="display:none;">
+              <div class="card">
+                <div class="card-title">
+                  <span>Interactive Tensor Input (28×28)</span>
+                  <span style="font-size:11px;color:var(--accent-cyan)">Draw a digit</span>
+                </div>
+                <div class="canvas-box">
+                  <canvas id="studioCanvas" width="168" height="168"></canvas>
+                  <div class="btn-group">
+                    <button class="btn-sub" onclick="clearStudioCanvas()">Clear</button>
+                    <button class="btn-sub" onclick="presetStudioCanvas('7')">Preset '7'</button>
+                    <button class="btn-sub" onclick="presetStudioCanvas('3')">Preset '3'</button>
+                  </div>
+                </div>
+                <button class="btn-blue" onclick="runStudioInference()">⚡ Run Inference on Device</button>
+              </div>
+              <div class="card">
+                <div class="card-title">Inference Result &amp; Telemetry</div>
+                <div class="terminal-output" id="studioOutput">// Run inference from the canvas to see real-time results.</div>
+              </div>
+            </div>
+
+          </div><!-- /editor-body -->
+        </div><!-- /editor-section -->
+
+        <!-- ── VS Code Style Functional Terminal (resizable) ──────────── -->
+        <div class="panel-resize-handle" id="panelResizeHandle"></div>
+        <section class="bottom-panel" id="bottomPanel">
+          
+          <!-- VS Code Panel Header -->
+          <div class="panel-tabs">
+            <div class="panel-tab-group">
+              <div class="panel-tab" id="ptab-problems" onclick="switchPanelTab('problems', this)">PROBLEMS <span class="tab-badge">0</span></div>
+              <div class="panel-tab" id="ptab-output" onclick="switchPanelTab('output', this)">OUTPUT</div>
+              <div class="panel-tab" id="ptab-debug" onclick="switchPanelTab('debug', this)">DEBUG CONSOLE</div>
+              <div class="panel-tab active" id="ptab-terminal" onclick="switchPanelTab('terminal', this)">TERMINAL</div>
+              <div class="panel-tab" id="ptab-profiler" onclick="switchPanelTab('profiler', this)">PROFILER</div>
+              <div class="panel-tab" id="ptab-fpga" onclick="switchPanelTab('fpga', this)">FPGA</div>
+            </div>
+
+            <!-- VS Code Terminal Control Bar -->
+            <div class="terminal-toolbar">
+              <select id="terminalSelect" class="vscode-term-select" onchange="switchTerminalSession(this.value)">
+                <option value="default">1: bash (~/NeuralEdge)</option>
+              </select>
+              <button class="icon-btn" title="New Terminal" onclick="addNewTerminalTab()">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              </button>
+              <button class="icon-btn" title="Clear Terminal (Ctrl+L)" onclick="clearTerminal()">
+                <svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+              </button>
+              <button class="icon-btn" title="Kill Terminal" onclick="killCurrentTerminal()">
+                <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+              <button class="icon-btn" title="Toggle Bottom Panel (Ctrl+`)" onclick="toggleBottomPanel()">
+                <svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Quick Action Shell Chips -->
+          <div class="terminal-chip-bar">
+            <span class="chip-label">QUICK COMMANDS:</span>
+            <button class="term-chip" onclick="execQuickCmd('ls -la')">ls -la</button>
+            <button class="term-chip" onclick="execQuickCmd('pwd')">pwd</button>
+            <button class="term-chip" onclick="execQuickCmd('git status')">git status</button>
+            <button class="term-chip" onclick="execQuickCmd('python3 host/host.py status')">pio / host status</button>
+            <button class="term-chip" onclick="execQuickCmd('clear')">clear</button>
+          </div>
+
+          <div class="panel-body" id="panelBody">
+            <!-- Terminal Pane -->
+            <div class="panel-pane" id="pane-terminal">
+              <div id="terminalOutput" class="terminal-lines"></div>
+              <div class="vscode-prompt-row">
+                <span class="vscode-prompt" id="vscodePrompt">
+                  <span class="prompt-user">user@neuraledge</span>:<span class="prompt-path" id="promptPath">~</span>$ 
+                </span>
+                <input id="terminalInput" class="vscode-term-input" placeholder="Type bash command…" autocomplete="off" spellcheck="false" onkeydown="handleTerminalInput(event)">
+              </div>
+            </div>
+            
+            <!-- Output Pane -->
+            <div class="panel-pane hidden" id="pane-output">
+              <div id="outputContent" class="terminal-lines">
+                <div class="t-line t-info">[NeuralEdge Studio Task Runner Ready]</div>
+              </div>
+            </div>
+
+            <!-- Problems Pane -->
+            <div class="panel-pane hidden" id="pane-problems">
+              <div class="pane-placeholder">No problems or lint warnings detected in workspace.</div>
+            </div>
+
+            <!-- Debug Console Pane -->
+            <div class="panel-pane hidden" id="pane-debug">
+              <div class="pane-placeholder">Debug session not active. Press F5 to start gdb / Python debugging.</div>
+            </div>
+
+            <!-- Profiler Pane -->
+            <div class="panel-pane hidden" id="pane-profiler">
+              <div id="profilerContent" class="profiler-content">
+                <div class="pane-placeholder">Connect a device and run inference to see profiler data.</div>
+              </div>
+            </div>
+
+            <!-- FPGA Pane -->
+            <div class="panel-pane hidden" id="pane-fpga">
+              <div id="fpgaContent" class="profiler-content">
+                <div class="pane-placeholder">Connect a device to view FPGA utilization.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div><!-- /ide-body -->
+
+    <!-- Status bar -->
+    <footer class="ide-statusbar">
+      <div class="sb-left">
+        <span id="sb-branch">
+          <svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2" fill="none"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+          main
+        </span>
+        <span id="sb-errors">
+          <svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" fill="none" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          0
+        </span>
+      </div>
+      <div class="sb-mid" id="sb-mid">NeuralEdge Studio v1.0.0</div>
+      <div class="sb-right">
+        <span id="sb-lang">—</span>
+        <span id="sb-cursor">Ln 1, Col 1</span>
+        <span id="sb-connection" class="sb-disconnected">● Disconnected</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Context Menu -->
+  <div class="context-menu" id="contextMenu">
+    <div class="ctx-item" id="ctx-open" onclick="ctxAction('open')">Open File</div>
+    <div class="ctx-item" id="ctx-rename" onclick="ctxAction('rename')">Rename…</div>
+    <div class="ctx-item" id="ctx-delete" onclick="ctxAction('delete')">Delete</div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" onclick="ctxAction('newfile')">New File Here…</div>
+    <div class="ctx-item" onclick="ctxAction('newfolder')">New Folder Here…</div>
+  </div>
+
+  <!-- New File Dialog -->
+  <div class="modal-overlay" id="newFileModal" style="display:none" onclick="closeNewFileModal(event)">
+    <div class="modal">
+      <div class="modal-title">New File</div>
+      <input id="newFileName" class="input-ip" style="width:100%" placeholder="filename.py" onkeydown="if(event.key==='Enter')createNewFile(); else if(event.key==='Escape')closeNewFileModal();">
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeNewFileModal()">Cancel</button>
+        <button class="btn-blue" onclick="createNewFile()">Create File</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Folder Dialog -->
+  <div class="modal-overlay" id="newFolderModal" style="display:none" onclick="closeNewFolderModal(event)">
+    <div class="modal">
+      <div class="modal-title">New Folder</div>
+      <input id="newFolderName" class="input-ip" style="width:100%" placeholder="folder_name" onkeydown="if(event.key==='Enter')createNewFolder(); else if(event.key==='Escape')closeNewFolderModal();">
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeNewFolderModal()">Cancel</button>
+        <button class="btn-blue" onclick="createNewFolder()">Create Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Dialog -->
+  <div class="modal-overlay" id="renameModal" style="display:none" onclick="closeRenameModal(event)">
+    <div class="modal">
+      <div class="modal-title">Rename</div>
+      <input id="renameInput" class="input-ip" style="width:100%" placeholder="new_name.py" onkeydown="if(event.key==='Enter')submitRename(); else if(event.key==='Escape')closeRenameModal();">
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeRenameModal()">Cancel</button>
+        <button class="btn-blue" onclick="submitRename()">Rename</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

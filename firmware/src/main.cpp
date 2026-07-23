@@ -10,7 +10,7 @@
 
 #include "config.h"
 #include "http_server.h"
-#include "inference_engine.h"
+#include "ne_runtime/runtime_manager.h"
 #include "model_descriptor.h"
 
 // -----------------------------------------------------------
@@ -59,17 +59,17 @@ void setup() {
     //    restore whatever was previously saved. The FPGA descriptor
     //    (DESCRIPTOR_PATH) takes priority; if absent we fall back to a
     //    saved .tflite model (only when the TFLite backend is compiled in).
-    inference_engine_init();
+    runtime_manager_init();
     if (descriptor_exists()) {
         Serial.printf("[INF] Restoring FPGA descriptor from %s\n", DESCRIPTOR_PATH);
-        if (inference_engine_load_descriptor()) {
+        if (runtime_manager_load_descriptor()) {
             Serial.println("[INF] FPGA model ready");
         } else {
             Serial.println("[INF] Saved descriptor failed to load — awaiting upload");
         }
     } else if (LittleFS.exists(MODEL_PATH)) {
         Serial.printf("[INF] Restoring saved TFLite model from %s\n", MODEL_PATH);
-        if (inference_engine_load(MODEL_PATH)) {
+        if (runtime_manager_load_model(MODEL_PATH)) {
             Serial.println("[INF] Model ready");
         } else {
             Serial.println("[INF] Saved model failed to load — will await new upload");

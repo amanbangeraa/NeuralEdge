@@ -39,6 +39,16 @@ import sys
 import time
 from pathlib import Path
 
+# Add sdk/python to path so host.py uses NeuralEdge SDK for device operations
+_sdk_dir = Path(__file__).resolve().parent.parent / "sdk" / "python"
+if _sdk_dir.exists() and str(_sdk_dir) not in sys.path:
+    sys.path.insert(0, str(_sdk_dir))
+
+try:
+    from neuraledge import NeuralEdge
+except ImportError:
+    NeuralEdge = None
+
 # ---------------------------------------------------------------
 # Lazy imports so the script starts fast even without all deps
 # ---------------------------------------------------------------
@@ -284,19 +294,26 @@ def cmd_export(args):
 # UPLOAD
 # ---------------------------------------------------------------
 def cmd_upload(args):
-    import requests
-
     tflite = Path(args.model_path)
     if not tflite.exists():
         print(f"[upload] File not found: {tflite}")
         sys.exit(1)
 
-    url = f"http://{args.ip}/upload"
-    print(f"[upload] Sending {tflite.name} ({tflite.stat().st_size//1024} KB) → {url}")
+    print(f"[upload] Sending {tflite.name} ({tflite.stat().st_size//1024} KB) → http://{args.ip}/upload")
+    if NeuralEdge:
+        try:
+            client = NeuralEdge(args.ip)
+            data = client.installModel(tflite, model_type="tflite")
+            print("[upload] ✓ Model installed via SDK")
+            print(f"[upload]   Model info: {data.get('model_info')}")
+            return
+        except Exception as e:
+            print(f"[upload] SDK install error: {e}")
 
+    import requests
+    url = f"http://{args.ip}/upload"
     with open(tflite, "rb") as f:
         r = requests.post(url, files={"model": (tflite.name, f, "application/octet-stream")})
-
     print(f"[upload] HTTP {r.status_code}")
     try:
         data = r.json()
@@ -311,23 +328,6 @@ def cmd_upload(args):
 
 # ---------------------------------------------------------------
 # FPGA DESCRIPTOR  (build + upload descriptor JSON)
-#
-# The FPGA accelerator's weights are baked into the bitstream at
-# synthesis time (via $readmemh) and cannot be changed at runtime.
-# "Loading a model" on the ESP32 therefore means uploading a small
-# JSON descriptor that carries only metadata:
-#
-#   {
-#     "name":             "mnist-mlp",
-#     "input_size":       784,        # uint8 bytes the FPGA expects
-#     "input_scale":      0.003922,   # q = round(x / scale + zero_point)
-#     "input_zero_point": 0,
-#     "num_classes":      10,
-#     "labels":           ["0","1",...,"9"]
-#   }
-#
-# The ESP32 uses this to quantize float32 /infer input to uint8 and to
-# map the FPGA's 1-byte class index back to a human-readable label.
 # ---------------------------------------------------------------
 def cmd_fpga_descriptor(args):
     import json
@@ -335,15 +335,12 @@ def cmd_fpga_descriptor(args):
     # ── Resolve labels ──────────────────────────────────────
     labels = []
     if args.labels:
-        # If the argument is an existing file path, read one label per
-        # line; otherwise treat it as a comma-separated list.
         if Path(args.labels).exists():
             labels = [l.strip() for l in Path(args.labels).read_text().splitlines()
                       if l.strip()]
         else:
             labels = [l.strip() for l in args.labels.split(",") if l.strip()]
 
-    # Default to numeric labels "0".."N-1" if none were supplied.
     if not labels:
         labels = [str(i) for i in range(args.num_classes)]
 
@@ -352,7 +349,6 @@ def cmd_fpga_descriptor(args):
               f"{args.num_classes} classes — remaining will be '?'.")
     labels = labels[:args.num_classes]
 
-    # ── Build descriptor JSON ───────────────────────────────
     descriptor = {
         "name":             args.name,
         "input_size":       args.input_size,
@@ -369,11 +365,24 @@ def cmd_fpga_descriptor(args):
 
     print(f"[fpga-descriptor] Descriptor:\n{json_str}")
 
-    # ── Upload to ESP32 (skipped if no --ip given) ─────────
     if not args.ip:
         if not args.out:
             print("[fpga-descriptor] No --ip and no --out: nothing to do.")
         return
+
+    if NeuralEdge:
+        try:
+            client = NeuralEdge(args.ip)
+            tmp_path = Path("build/tmp_descriptor.json")
+            tmp_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json_str)
+            data = client.installModel(tmp_path, model_type="descriptor")
+            print("[fpga-descriptor] ✓ Descriptor loaded via SDK")
+            print(f"[fpga-descriptor]   Backend:    {data.get('backend')}")
+            print(f"[fpga-descriptor]   Model info: {data.get('model_info')}")
+            return
+        except Exception as e:
+            print(f"[fpga-descriptor] SDK upload error: {e}")
 
     import requests
     url = f"http://{args.ip}/upload"
@@ -398,15 +407,35 @@ def cmd_fpga_descriptor(args):
 # INFER
 # ---------------------------------------------------------------
 def cmd_infer(args):
+    vals = [float(v.strip()) for v in args.input.split(",")]
+
+    if NeuralEdge:
+        try:
+            client = NeuralEdge(args.ip)
+            data = client.run(vals, dtype="float32")
+            backend = data.get("backend", "?")
+            lat = data.get("latency_us", 0)
+            compat = data.get("compat", {})
+            cls = compat.get("class_id", data.get("class_id", 0))
+            label = compat.get("label", data.get("label", str(cls)))
+            conf = compat.get("confidence", data.get("confidence"))
+
+            print(f"[infer] Backend:    {backend}")
+            print(f"[infer] Class:      {cls} ({label})")
+            if conf is not None:
+                print(f"[infer] Confidence: {conf:.4f}")
+            else:
+                print(f"[infer] Confidence: — (FPGA backend)")
+            print(f"[infer] Latency:    {lat} µs  ({lat/1000:.2f} ms)")
+            return
+        except Exception as e:
+            print(f"[infer] SDK run error: {e}")
+
     import requests
     import struct
-
-    vals = [float(v.strip()) for v in args.input.split(",")]
-    buf  = struct.pack(f"{len(vals)}f", *vals)   # float32 LE
-
+    buf = struct.pack(f"{len(vals)}f", *vals)
     url = f"http://{args.ip}/infer"
-    r   = requests.post(url, data=buf,
-                        headers={"Content-Type": "application/octet-stream"})
+    r = requests.post(url, data=buf, headers={"Content-Type": "application/octet-stream"})
 
     print(f"[infer] HTTP {r.status_code}")
     try:
@@ -415,13 +444,9 @@ def cmd_infer(args):
             cls     = data.get("class_id")
             backend = data.get("backend", "?")
             lat     = data.get("latency_us")
-            # confidence / raw_outputs are None for the FPGA backend,
-            # which returns only a 1-byte class index.
             conf    = data.get("confidence")
             raw     = data.get("raw_outputs")
 
-            # Label: prefer --label-map if given, else use the firmware
-            # response (populated from the descriptor for the FPGA backend).
             if args.label_map and Path(args.label_map).exists():
                 labels = Path(args.label_map).read_text().splitlines()
                 label = labels[cls] if cls < len(labels) else str(cls)
@@ -437,12 +462,11 @@ def cmd_infer(args):
             print(f"[infer] Latency:    {lat} µs  ({lat/1000:.2f} ms)")
             if raw is not None:
                 print(f"[infer] Raw output: {raw}")
-            else:
-                print(f"[infer] Raw output: — (FPGA backend: no output vector)")
         else:
             print(f"[infer] Error: {data.get('message')}")
     except Exception:
         print(r.text)
+
 
 
 # ---------------------------------------------------------------
