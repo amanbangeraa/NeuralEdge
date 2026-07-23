@@ -19,7 +19,7 @@
 //  the model descriptor's input_size).
 //
 //  Weights are baked into the bitstream at synthesis time; this
-//  driver only transports activations. See docs/FPGA_INTEGRATION.md.
+//  driver only transports activations.
 // ============================================================
 
 // Initialise UART2 with the pins/baud from config.h.
@@ -48,5 +48,5 @@ void fpga_accel_flush_rx();
 // Optional link liveness check. Sends FPGA_HANDSHAKE_BYTE and
 // waits for it to be echoed back. The stock Basys3 firmware does
 // NOT implement an echo, so this returns false by default unless
-// the FPGA side is extended. See docs/FPGA_INTEGRATION.md §Handshake.
+// the FPGA side is extended.
 bool fpga_accel_ping();

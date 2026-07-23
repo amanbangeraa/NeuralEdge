@@ -25,7 +25,7 @@
 //      "labels":      ["no_human", "human"]
 //    }
 //
-//  See docs/FPGA_INTEGRATION.md for the full contract.
+//  The ESP32 firmware treats this JSON as the runtime contract for FPGA models.
 // ============================================================
 
 struct ModelDescriptor {

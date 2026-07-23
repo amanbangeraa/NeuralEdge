@@ -18,11 +18,10 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Training data (large — download separately)
+# Generated data and outputs
+build/
 training/data/
 training/thermal/data/
-
-# Model weights (regenerate via training scripts)
 training/weights/
 training/thermal/weights/
 
