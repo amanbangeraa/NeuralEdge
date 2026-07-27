@@ -89,7 +89,10 @@ namespace tflite_backend {
             snprintf(tmp, sizeof(tmp), "%s%d", (i ? "x" : ""), out->dims->data[i]);
             strncat(out_shape, tmp, sizeof(out_shape) - strlen(out_shape) - 1);
         }
-        const char* dtype = (in->type == kTfLiteFloat32) ? "float32" : "int8";
+        const char* dtype = "other";
+        if (in->type == kTfLiteFloat32) dtype = "float32";
+        else if (in->type == kTfLiteInt8) dtype = "int8";
+        else if (in->type == kTfLiteUInt8) dtype = "uint8";
         snprintf(s_tflite_info, sizeof(s_tflite_info),
                  "input: [%s] output: [%s] dtype: %s size: %u B",
                  in_shape, out_shape, dtype, (unsigned)s_model_size);
@@ -198,6 +201,11 @@ namespace tflite_backend {
             int32_t zp  = output_tensor->params.zero_point;
             for (size_t i = 0; i < n; i++)
                 s_out_buf[i] = (output_tensor->data.int8[i] - zp) * scale;
+        } else if (output_tensor->type == kTfLiteUInt8) {
+            float scale = output_tensor->params.scale;
+            int32_t zp  = output_tensor->params.zero_point;
+            for (size_t i = 0; i < n; i++)
+                s_out_buf[i] = (output_tensor->data.uint8[i] - zp) * scale;
         } else {
             snprintf(res.error_msg, sizeof(res.error_msg),
                      "Unsupported output dtype %d", output_tensor->type);

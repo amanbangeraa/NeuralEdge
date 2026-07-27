@@ -3,7 +3,6 @@
 #include "inference_engine.h"
 
 #include <Arduino.h>
-#include <ESP.h>
 
 void device_status_read(DeviceStatusSnapshot* out) {
     if (!out) return;

@@ -6,6 +6,7 @@ import { EventEmitter } from 'events';
 import { spawn, ChildProcess } from 'child_process';
 import path from 'path';
 import fs from 'fs-extra';
+import { SerialPort } from 'serialport';
 import { BuildState, BuildStep, BuildStepStatus, Project } from '../types';
 
 export class BuildService extends EventEmitter {
@@ -160,25 +161,18 @@ export class BuildService extends EventEmitter {
       return;
     }
 
-    // Skip compilation when no device port is configured (mock/no-hardware mode)
-    const uploadPort = project.config.board.uploadPort;
-    if (!uploadPort) {
-      this.appendLog('firmware', 'No upload port configured — skipping compile (mock/no-hardware mode)');
-      this.appendLog('firmware', 'Connect a device and set board.uploadPort to enable real firmware build');
-      await this.delay(400);
-      return;
-    }
-
     const pioAvailable = await this.commandExists('pio');
     if (!pioAvailable) {
-      this.appendLog('firmware', '⚠ PlatformIO (pio) not found in PATH — skipping');
+      this.appendLog('firmware', '⚠ PlatformIO (pio) not found in PATH — skipping compile');
       this.appendLog('firmware', '  Install: pip install platformio');
       await this.delay(300);
       return;
     }
 
-    this.appendLog('firmware', `$ pio run -e ${project.config.board.id}`);
-    await this.runCommand('pio', ['run', '-e', project.config.board.id], firmwarePath, 'firmware');
+    const boardId = project.config?.board?.id || 'esp32dev';
+    this.appendLog('firmware', `Compiling firmware for target board: ${boardId}...`);
+    this.appendLog('firmware', `$ pio run -e ${boardId}`);
+    await this.runCommand('pio', ['run', '-e', boardId], firmwarePath, 'firmware');
   }
 
   private async compileModel(project: Project): Promise<void> {
@@ -222,9 +216,23 @@ export class BuildService extends EventEmitter {
   }
 
   private async flashFirmware(project: Project): Promise<void> {
-    const uploadPort = project.config.board.uploadPort;
+    let uploadPort = project.config.board.uploadPort;
+
     if (!uploadPort) {
-      this.appendLog('flash', 'No upload port configured — skipping flash (mock/no-hardware mode)');
+      try {
+        const ports = await SerialPort.list();
+        if (ports.length > 0) {
+          uploadPort = ports[0].path;
+          this.appendLog('flash', `Auto-detected ESP32 serial port: ${uploadPort}`);
+        }
+      } catch (err: any) {
+        this.appendLog('flash', `Serial port scan notice: ${err.message}`);
+      }
+    }
+
+    if (!uploadPort) {
+      this.appendLog('flash', '⚠ No serial port configured or auto-detected (mock/no-hardware mode)');
+      this.appendLog('flash', '  Plug in your ESP32 board via USB and select the serial port to flash real hardware');
       await this.delay(400);
       return;
     }
@@ -244,10 +252,12 @@ export class BuildService extends EventEmitter {
       return;
     }
 
-    this.appendLog('flash', `$ pio run --target upload -e ${project.config.board.id}`);
+    const boardId = project.config?.board?.id || 'esp32dev';
+    this.appendLog('flash', `Flashing firmware to ${uploadPort}...`);
+    this.appendLog('flash', `$ pio run --target upload -e ${boardId} --upload-port ${uploadPort}`);
     await this.runCommand(
       'pio',
-      ['run', '--target', 'upload', '-e', project.config.board.id],
+      ['run', '--target', 'upload', '-e', boardId, '--upload-port', uploadPort],
       firmwarePath,
       'flash'
     );

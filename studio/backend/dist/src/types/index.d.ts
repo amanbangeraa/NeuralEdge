@@ -219,7 +219,7 @@ export interface FileNode {
     modified?: string;
     children?: FileNode[];
 }
-export type WSEventType = 'device:connected' | 'device:disconnected' | 'device:status' | 'serial:data' | 'serial:error' | 'build:progress' | 'build:log' | 'build:complete' | 'build:error' | 'deploy:progress' | 'deploy:complete' | 'deploy:error' | 'profiler:metrics' | 'profiler:snapshot' | 'model:compile:progress' | 'model:compile:complete' | 'model:compile:error' | 'training:progress' | 'training:complete' | 'training:error' | 'terminal:data' | 'fpga:status' | 'notification';
+export type WSEventType = 'device:connected' | 'device:disconnected' | 'device:status' | 'serial:data' | 'serial:error' | 'build:progress' | 'build:step' | 'build:log' | 'build:complete' | 'build:error' | 'deploy:progress' | 'deploy:complete' | 'deploy:error' | 'profiler:metrics' | 'profiler:snapshot' | 'model:compile:progress' | 'model:compile:complete' | 'model:compile:error' | 'training:progress' | 'training:complete' | 'training:error' | 'terminal:data' | 'fpga:status' | 'notification';
 export interface WSMessage<T = unknown> {
     type: WSEventType;
     payload: T;

@@ -1,17 +1,86 @@
 // ============================================================
-//  NeuralEdge ESP32 — main.cpp
-//  Boot: connect Wi-Fi, mount LittleFS, start HTTP server,
-//        restore any previously uploaded model.
+//  NeuralEdge ESP32 — Face Recognition Runtime
+//  Boot: mount LittleFS, connect Wi-Fi, restore model, start HTTP
+//        server, then run camera captures through runtime_manager.
 // ============================================================
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <LittleFS.h>
+#include "esp_camera.h"
 
 #include "config.h"
 #include "http_server.h"
 #include "ne_runtime/runtime_manager.h"
 #include "model_descriptor.h"
+
+#ifndef FACE_IMG_W
+#define FACE_IMG_W 96
+#endif
+
+#ifndef FACE_IMG_H
+#define FACE_IMG_H 96
+#endif
+
+#ifndef FACE_CONF_THRESHOLD
+#define FACE_CONF_THRESHOLD 0.70f
+#endif
+
+#ifndef FACE_INFER_INTERVAL_MS
+#define FACE_INFER_INTERVAL_MS 1500
+#endif
+
+#ifndef FACE_MAX_LABELS
+#define FACE_MAX_LABELS 32
+#endif
+
+#ifndef FACE_LABEL_LEN
+#define FACE_LABEL_LEN 24
+#endif
+
+#if defined(CAMERA_MODEL_AI_THINKER)
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+#elif defined(CAMERA_MODEL_ESP32S3)
+#define PWDN_GPIO_NUM     -1
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM     15
+#define SIOD_GPIO_NUM      4
+#define SIOC_GPIO_NUM      5
+#define Y2_GPIO_NUM       11
+#define Y3_GPIO_NUM        9
+#define Y4_GPIO_NUM        8
+#define Y5_GPIO_NUM       10
+#define Y6_GPIO_NUM       12
+#define Y7_GPIO_NUM       18
+#define Y8_GPIO_NUM       17
+#define Y9_GPIO_NUM       16
+#define VSYNC_GPIO_NUM     6
+#define HREF_GPIO_NUM      7
+#define PCLK_GPIO_NUM     13
+#else
+#warning "No CAMERA_MODEL_* build flag selected; camera inference will be disabled."
+#endif
+
+static uint8_t s_face_input[FACE_IMG_W * FACE_IMG_H * 3];
+static char s_labels[FACE_MAX_LABELS][FACE_LABEL_LEN];
+static int s_label_count = 0;
+static bool s_camera_ready = false;
+static uint32_t s_last_infer_ms = 0;
 
 // -----------------------------------------------------------
 // Wi-Fi connection helper
@@ -39,11 +108,161 @@ static bool wifi_connect() {
     return true;
 }
 
+static bool camera_init_face() {
+#if defined(CAMERA_MODEL_AI_THINKER) || defined(CAMERA_MODEL_ESP32S3)
+    camera_config_t config{};
+    config.ledc_channel = LEDC_CHANNEL_0;
+    config.ledc_timer = LEDC_TIMER_0;
+    config.pin_d0 = Y2_GPIO_NUM;
+    config.pin_d1 = Y3_GPIO_NUM;
+    config.pin_d2 = Y4_GPIO_NUM;
+    config.pin_d3 = Y5_GPIO_NUM;
+    config.pin_d4 = Y6_GPIO_NUM;
+    config.pin_d5 = Y7_GPIO_NUM;
+    config.pin_d6 = Y8_GPIO_NUM;
+    config.pin_d7 = Y9_GPIO_NUM;
+    config.pin_xclk = XCLK_GPIO_NUM;
+    config.pin_pclk = PCLK_GPIO_NUM;
+    config.pin_vsync = VSYNC_GPIO_NUM;
+    config.pin_href = HREF_GPIO_NUM;
+    config.pin_sccb_sda = SIOD_GPIO_NUM;
+    config.pin_sccb_scl = SIOC_GPIO_NUM;
+    config.pin_pwdn = PWDN_GPIO_NUM;
+    config.pin_reset = RESET_GPIO_NUM;
+    config.xclk_freq_hz = 20000000;
+    config.pixel_format = PIXFORMAT_RGB565;
+    config.frame_size = FRAMESIZE_QQVGA;  // 160 x 120, resized to FACE_IMG_W/H
+    config.jpeg_quality = 12;
+    config.fb_count = psramFound() ? 2 : 1;
+    config.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
+    config.grab_mode = CAMERA_GRAB_LATEST;
+
+    esp_err_t err = esp_camera_init(&config);
+    if (err != ESP_OK) {
+        Serial.printf("[CAM] Init failed: 0x%x\n", err);
+        return false;
+    }
+
+    sensor_t* sensor = esp_camera_sensor_get();
+    if (sensor) {
+        sensor->set_brightness(sensor, 0);
+        sensor->set_contrast(sensor, 1);
+        sensor->set_saturation(sensor, 0);
+        sensor->set_framesize(sensor, FRAMESIZE_QQVGA);
+    }
+
+    Serial.println("[CAM] Camera ready (RGB565 QQVGA -> RGB888 96x96)");
+    return true;
+#else
+    Serial.println("[CAM] Disabled. Build with CAMERA_MODEL_AI_THINKER or CAMERA_MODEL_ESP32S3.");
+    return false;
+#endif
+}
+
+static void trim_line(char* s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
+        s[--n] = '\0';
+    }
+    char* p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static bool load_face_labels() {
+    s_label_count = 0;
+    File f = LittleFS.open(LABELS_PATH, "r");
+    if (!f) {
+        Serial.printf("[LABELS] %s missing; class_id will be printed without names\n", LABELS_PATH);
+        return false;
+    }
+
+    while (f.available() && s_label_count < FACE_MAX_LABELS) {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (line.length() == 0) continue;
+        line.toCharArray(s_labels[s_label_count], FACE_LABEL_LEN);
+        s_labels[s_label_count][FACE_LABEL_LEN - 1] = '\0';
+        trim_line(s_labels[s_label_count]);
+        if (strlen(s_labels[s_label_count]) > 0) s_label_count++;
+    }
+    f.close();
+
+    Serial.printf("[LABELS] Loaded %d labels from %s\n", s_label_count, LABELS_PATH);
+    return s_label_count > 0;
+}
+
+static const char* face_label_for(int class_id) {
+    if (class_id >= 0 && class_id < s_label_count) return s_labels[class_id];
+    return "unknown";
+}
+
+static inline void rgb565_to_rgb888(uint16_t px, uint8_t& r, uint8_t& g, uint8_t& b) {
+    r = (uint8_t)(((px >> 11) & 0x1F) * 255 / 31);
+    g = (uint8_t)(((px >> 5) & 0x3F) * 255 / 63);
+    b = (uint8_t)((px & 0x1F) * 255 / 31);
+}
+
+static bool capture_face_input() {
+    if (!s_camera_ready) return false;
+
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (!fb) {
+        Serial.println("[CAM] Capture failed");
+        return false;
+    }
+
+    bool ok = (fb->format == PIXFORMAT_RGB565 && fb->buf && fb->len >= (size_t)(fb->width * fb->height * 2));
+    if (!ok) {
+        Serial.printf("[CAM] Unexpected frame format=%d len=%u size=%ux%u\n",
+                      fb->format, (unsigned)fb->len, fb->width, fb->height);
+        esp_camera_fb_return(fb);
+        return false;
+    }
+
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(fb->buf);
+    for (int y = 0; y < FACE_IMG_H; y++) {
+        int sy = (y * fb->height) / FACE_IMG_H;
+        for (int x = 0; x < FACE_IMG_W; x++) {
+            int sx = (x * fb->width) / FACE_IMG_W;
+            uint16_t px = src[sy * fb->width + sx];
+            size_t dst = (size_t)(y * FACE_IMG_W + x) * 3;
+            rgb565_to_rgb888(px, s_face_input[dst], s_face_input[dst + 1], s_face_input[dst + 2]);
+        }
+    }
+
+    esp_camera_fb_return(fb);
+    return true;
+}
+
+static void run_face_inference_once() {
+    if (!runtime_manager_ready()) return;
+    if (!capture_face_input()) return;
+
+    RuntimeRunRequest req{s_face_input, sizeof(s_face_input)};
+    InferenceResult r = runtime_manager_run(&req);
+    if (!r.ok) {
+        Serial.printf("[FACE] inference_failed message=\"%s\" backend=%s\n",
+                      r.error_msg, runtime_manager_backend_name());
+        return;
+    }
+
+    const char* label = face_label_for(r.class_id);
+    const char* decision = (r.confidence >= FACE_CONF_THRESHOLD) ? label : "unknown";
+    Serial.printf("[FACE] class_id=%d label=\"%s\" decision=\"%s\" confidence=%.3f latency_us=%u backend=%s\n",
+                  r.class_id,
+                  label,
+                  decision,
+                  r.confidence,
+                  (unsigned)r.latency_us,
+                  runtime_manager_backend_name());
+}
+
 // -----------------------------------------------------------
 void setup() {
-    Serial.begin(115200);
+    Serial.begin(SERIAL_BAUD);
     delay(200);
-    Serial.println("\n=== NeuralEdge ESP32 Firmware ===");
+    Serial.println("\n=== NeuralEdge ESP32 Face Recognition Firmware ===");
 
     // 1. File system
     if (!LittleFS.begin(true /*format on fail*/)) {
@@ -55,7 +274,11 @@ void setup() {
     // 2. Wi-Fi (falls back to AP if credentials missing / timeout)
     wifi_connect();
 
-    // 3. Inference engine — initialise all backends, then try to
+    // 3. Camera and label metadata for the face-recognition loop.
+    s_camera_ready = camera_init_face();
+    load_face_labels();
+
+    // 4. Inference engine — initialise all backends, then try to
     //    restore whatever was previously saved. The FPGA descriptor
     //    (DESCRIPTOR_PATH) takes priority; if absent we fall back to a
     //    saved .tflite model (only when the TFLite backend is compiled in).
@@ -78,13 +301,19 @@ void setup() {
         Serial.println("[INF] No saved model — awaiting upload");
     }
 
-    // 4. HTTP server
+    // 5. HTTP server
     http_server_start();
     Serial.println("[HTTP] Server started");
     Serial.println("=================================");
 }
 
 void loop() {
-    // HTTP server is handled via AsyncWebServer callbacks
+    // HTTP server is handled via AsyncWebServer callbacks. The camera loop
+    // opportunistically runs only when a runtime model is ready.
+    const uint32_t now = millis();
+    if (s_camera_ready && runtime_manager_ready() && (now - s_last_infer_ms) >= FACE_INFER_INTERVAL_MS) {
+        s_last_infer_ms = now;
+        run_face_inference_once();
+    }
     delay(10);
 }

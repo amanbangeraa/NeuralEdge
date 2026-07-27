@@ -123,8 +123,8 @@ export const buildApi = {
 export const terminalApi = {
   getSessions: () => http.get('/terminal').then(r => r.data.data),
 
-  create: (name?: string, cwd?: string) =>
-    http.post('/terminal', { name, cwd }).then(r => r.data.data),
+  create: (name?: string, projectId?: string) =>
+    http.post('/terminal', { name, projectId }).then(r => r.data.data),
 
   write: (id: string, data: string) =>
     http.post(`/terminal/${id}/write`, { data }).then(r => r.data),

@@ -46,7 +46,7 @@ const projectService = new ProjectService_1.ProjectService();
 const deviceService = new DeviceService_1.DeviceService();
 const buildService = new BuildService_1.BuildService();
 const modelService = new ModelService_1.ModelService();
-const terminalService = new TerminalService_1.TerminalService();
+const terminalService = new TerminalService_1.TerminalService(projectService);
 // ─── WebSocket ────────────────────────────────────────────────────────────────
 const wsManager = new WebSocketManager_1.WebSocketManager(server, deviceService, buildService, modelService, terminalService);
 exports.wsManager = wsManager;

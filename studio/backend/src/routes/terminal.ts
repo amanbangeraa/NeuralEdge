@@ -16,11 +16,13 @@ export function createTerminalRoutes(terminalService: TerminalService): Router {
   // POST /api/terminal — create session
   router.post('/', async (req: Request, res: Response) => {
     try {
-      const { name, cwd } = req.body;
-      const session = await terminalService.createSession(name, cwd);
+      const { name, projectId } = req.body;
+      const session = await terminalService.createSession(name, projectId);
       res.status(201).json({ ok: true, data: session });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err.message });
+      const message = err?.message || 'Failed to create terminal session';
+      const status = message.includes('Open a NeuralEdge project before creating a terminal') ? 400 : 500;
+      res.status(status).json({ ok: false, error: message });
     }
   });
 

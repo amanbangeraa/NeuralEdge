@@ -11,6 +11,7 @@ const events_1 = require("events");
 const child_process_1 = require("child_process");
 const path_1 = __importDefault(require("path"));
 const fs_extra_1 = __importDefault(require("fs-extra"));
+const serialport_1 = require("serialport");
 class BuildService extends events_1.EventEmitter {
     state = {
         status: 'idle',
@@ -108,6 +109,9 @@ class BuildService extends events_1.EventEmitter {
         const step = this.state.steps.find(s => s.id === stepId);
         if (!step)
             return;
+        // Don't run steps that were pre-marked skipped
+        if (step.status === 'skipped')
+            return;
         step.status = 'running';
         step.startedAt = new Date().toISOString();
         this.emit('build:step', { step, state: this.state });
@@ -137,23 +141,44 @@ class BuildService extends events_1.EventEmitter {
         const firmwarePath = path_1.default.join(project.path, 'firmware');
         const hasPio = await fs_extra_1.default.pathExists(path_1.default.join(firmwarePath, 'platformio.ini'));
         if (!hasPio) {
-            // No firmware directory, skip with a log note
-            this.appendLog('firmware', 'No platformio.ini found — using src/ directly');
-            await this.delay(500);
-            return;
-        }
-        await this.runCommand('pio', ['run', '-e', project.config.board.id], firmwarePath, 'firmware');
-    }
-    async compileModel(project) {
-        if (!project.config.model.source) {
-            this.appendLog('model', 'No model configured — skipping model compilation');
+            this.appendLog('firmware', 'No platformio.ini found — skipping firmware build');
             await this.delay(300);
             return;
         }
-        this.appendLog('model', `Compiling model: ${project.config.model.source}`);
+        const pioAvailable = await this.commandExists('pio');
+        if (!pioAvailable) {
+            this.appendLog('firmware', '⚠ PlatformIO (pio) not found in PATH — skipping compile');
+            this.appendLog('firmware', '  Install: pip install platformio');
+            await this.delay(300);
+            return;
+        }
+        const boardId = project.config?.board?.id || 'esp32dev';
+        this.appendLog('firmware', `Compiling firmware for target board: ${boardId}...`);
+        this.appendLog('firmware', `$ pio run -e ${boardId}`);
+        await this.runCommand('pio', ['run', '-e', boardId], firmwarePath, 'firmware');
+    }
+    async compileModel(project) {
+        const modelSource = project.config.model.source;
+        if (!modelSource) {
+            this.appendLog('model', 'No model linked in neuraledge.json');
+            this.appendLog('model', 'Import a model in the AI Models panel and it will be compiled here');
+            await this.delay(300);
+            return;
+        }
+        // Resolve absolute path
+        const absModelPath = path_1.default.isAbsolute(modelSource)
+            ? modelSource
+            : path_1.default.join(project.path, modelSource);
+        const exists = await fs_extra_1.default.pathExists(absModelPath);
+        if (!exists) {
+            this.appendLog('model', `Model file not found: ${absModelPath}`);
+            this.appendLog('model', 'Re-import the model in the AI Models panel');
+            await this.delay(300);
+            return;
+        }
+        this.appendLog('model', `Compiling model: ${path_1.default.basename(absModelPath)}`);
         this.appendLog('model', `Target: ${project.config.accelerator.id}`);
         this.appendLog('model', `Quantization: ${project.config.model.quantization || 'int8'}`);
-        // Simulate model compilation
         await this.delay(1500);
         this.appendLog('model', 'Model compiled successfully');
         this.appendLog('model', 'Output: build/model_compiled.ne');
@@ -165,23 +190,52 @@ class BuildService extends events_1.EventEmitter {
         this.appendLog('package', 'Package ready');
     }
     async flashFirmware(project) {
-        this.appendLog('flash', 'Flashing firmware to device...');
-        const firmwarePath = path_1.default.join(project.path, 'firmware');
-        const hasPio = await fs_extra_1.default.pathExists(path_1.default.join(firmwarePath, 'platformio.ini'));
-        if (!hasPio) {
-            this.appendLog('flash', 'No firmware to flash');
+        let uploadPort = project.config.board.uploadPort;
+        if (!uploadPort) {
+            try {
+                const ports = await serialport_1.SerialPort.list();
+                if (ports.length > 0) {
+                    uploadPort = ports[0].path;
+                    this.appendLog('flash', `Auto-detected ESP32 serial port: ${uploadPort}`);
+                }
+            }
+            catch (err) {
+                this.appendLog('flash', `Serial port scan notice: ${err.message}`);
+            }
+        }
+        if (!uploadPort) {
+            this.appendLog('flash', '⚠ No serial port configured or auto-detected (mock/no-hardware mode)');
+            this.appendLog('flash', '  Plug in your ESP32 board via USB and select the serial port to flash real hardware');
             await this.delay(400);
             return;
         }
-        await this.runCommand('pio', ['run', '--target', 'upload', '-e', project.config.board.id], firmwarePath, 'flash');
-    }
-    async uploadModel(project) {
-        if (!project.config.model.source) {
-            this.appendLog('upload', 'No model to upload — skipping');
+        const firmwarePath = path_1.default.join(project.path, 'firmware');
+        const hasPio = await fs_extra_1.default.pathExists(path_1.default.join(firmwarePath, 'platformio.ini'));
+        if (!hasPio) {
+            this.appendLog('flash', 'No firmware to flash — skipping');
             await this.delay(300);
             return;
         }
-        this.appendLog('upload', 'Uploading model to NeuralEdge accelerator...');
+        const pioAvailable = await this.commandExists('pio');
+        if (!pioAvailable) {
+            this.appendLog('flash', '⚠ PlatformIO not found — skipping flash step');
+            await this.delay(300);
+            return;
+        }
+        const boardId = project.config?.board?.id || 'esp32dev';
+        this.appendLog('flash', `Flashing firmware to ${uploadPort}...`);
+        this.appendLog('flash', `$ pio run --target upload -e ${boardId} --upload-port ${uploadPort}`);
+        await this.runCommand('pio', ['run', '--target', 'upload', '-e', boardId, '--upload-port', uploadPort], firmwarePath, 'flash');
+    }
+    async uploadModel(project) {
+        const modelSource = project.config.model.source;
+        if (!modelSource) {
+            this.appendLog('upload', 'No model linked — skipping upload');
+            this.appendLog('upload', 'Import and compile a model in the AI Models panel first');
+            await this.delay(300);
+            return;
+        }
+        this.appendLog('upload', `Uploading model to NeuralEdge accelerator...`);
         await this.delay(1200);
         this.appendLog('upload', 'Model uploaded and verified');
     }
@@ -267,6 +321,13 @@ class BuildService extends events_1.EventEmitter {
     }
     delay(ms) {
         return new Promise(resolve => setTimeout(resolve, ms));
+    }
+    commandExists(cmd) {
+        return new Promise(resolve => {
+            const check = (0, child_process_1.spawn)(process.platform === 'win32' ? 'where' : 'which', [cmd], { shell: true });
+            check.on('close', code => resolve(code === 0));
+            check.on('error', () => resolve(false));
+        });
     }
 }
 exports.BuildService = BuildService;

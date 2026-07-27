@@ -6,7 +6,6 @@
 #include "inference_engine.h"
 
 #include <Arduino.h>
-#include <ESP.h>
 #include <LittleFS.h>
 
 void device_info_get(DeviceInfo* info) {

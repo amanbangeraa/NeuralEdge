@@ -66,10 +66,11 @@ class WebSocketManager {
         this.deviceService.on('profiler:metrics', (data) => this.broadcast('profiler:metrics', data));
         // Build events
         this.buildService.on('build:started', (data) => this.broadcast('build:progress', data));
-        this.buildService.on('build:step', (data) => this.broadcast('build:progress', data));
+        this.buildService.on('build:step', (data) => this.broadcast('build:step', data));
         this.buildService.on('build:log', (data) => this.broadcast('build:log', data));
         this.buildService.on('build:complete', (data) => this.broadcast('build:complete', data));
         this.buildService.on('build:error', (data) => this.broadcast('build:error', data));
+        this.buildService.on('build:aborted', (data) => this.broadcast('build:error', data));
         this.buildService.on('deploy:started', (data) => this.broadcast('deploy:progress', data));
         this.buildService.on('deploy:complete', (data) => this.broadcast('deploy:complete', data));
         this.buildService.on('deploy:error', (data) => this.broadcast('deploy:error', data));

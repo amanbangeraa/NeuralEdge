@@ -313,25 +313,19 @@ static void handle_upload(AsyncWebServerRequest* req) {
 }
 
 // -----------------------------------------------------------
-// POST /infer  — raw binary body (float32)
+// POST /infer  — raw binary tensor body
 //
-// Both backends accept float32 input here:
-//   • TFLite backend: passes the raw bytes straight to the model
-//     (must match the model's input tensor dtype/shape).
-//   • FPGA backend:   interprets the body as input_size float32
-//     values, quantizes each to uint8 per the descriptor, and
-//     streams them to the FPGA. The FPGA returns a 1-byte class
-//     index only — no confidence or raw output vector.
+//   • TFLite backend: passes bytes straight to the model. For the face
+//     workflow this is a raw uint8 RGB tensor: 96 * 96 * 3 = 27648 B.
+//   • FPGA backend: still accepts descriptor-defined float32 input and
+//     quantizes each value to uint8 before streaming to the FPGA.
 //
 // Same ESPAsyncWebServer lifecycle pattern as /upload: the body
 // handler accumulates chunks; the final handler (handle_infer)
 // runs inference and sends the response.
 // -----------------------------------------------------------
 
-// Max infer body: 1024 float32 values = 4096 bytes (covers MNIST 784
-// and thermal 1024-input models). Sized to fit comfortably on the
-// ESP32's heap-free static BSS.
-#define INFER_BODY_MAX_BYTES 4096
+#define INFER_BODY_MAX_BYTES SDK_RUN_BODY_MAX_BYTES
 
 static uint8_t g_infer_buf[INFER_BODY_MAX_BYTES];
 static size_t  g_infer_len = 0;
@@ -385,8 +379,21 @@ static void handle_infer(AsyncWebServerRequest* req) {
             for (size_t i = 0; i < r.num_outputs && i < 64; i++)
                 arr.add(r.raw_outputs[i]);
         }
+
+        // Also mirror successful inference responses to serial so Studio's
+        // Model Console can display HTTP-triggered inference output.
+        Serial.printf("[NE:INFER] ok=1 label=\"%s\" class_id=%d confidence=%.6f latency_us=%u backend=%s\n",
+                      r.label,
+                      r.class_id,
+                      r.confidence,
+                      (unsigned)r.latency_us,
+                      runtime_manager_backend_name());
     } else {
         doc["message"] = r.error_msg;
+        Serial.printf("[NE:INFER] ok=0 message=\"%s\" latency_us=%u backend=%s\n",
+                      r.error_msg,
+                      (unsigned)r.latency_us,
+                      runtime_manager_backend_name());
     }
 
     char buf[512];

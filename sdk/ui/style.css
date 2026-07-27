@@ -41,7 +41,7 @@ body{font-family:var(--font-sans);background:var(--bg-activity);color:var(--text
 /* Menu bar */
 .menu-bar{display:flex;gap:2px;position:relative}
 .menu-item-wrap{position:relative}
-.menu-item{padding:4px 10px;cursor:pointer;color:var(--text-muted);border-radius:4px;transition:all .15s}
+.menu-item{padding:4px 10px;cursor:pointer;color:var(--text-muted);border-radius:2px;transition:all .15s}
 .menu-item:hover,.menu-item.open{color:var(--text-bright);background:rgba(255,255,255,.07)}
 .menu-dropdown{display:none;position:absolute;top:100%;left:0;background:#2d2d2d;border:1px solid var(--border);border-radius:6px;min-width:200px;z-index:1000;padding:4px 0;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 .menu-dropdown.open{display:block}

@@ -24,5 +24,6 @@ export declare class BuildService extends EventEmitter {
     private createSteps;
     private createDeploySteps;
     private delay;
+    private commandExists;
 }
 //# sourceMappingURL=BuildService.d.ts.map

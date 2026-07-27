@@ -126,3 +126,36 @@
 .toast-enter {
   animation: toastSlide 150ms ease-out;
 }
+
+/* VS Code-like xterm terminal overrides */
+.ne-xterm-host .xterm {
+  height: 100%;
+  padding: 0;
+}
+
+.ne-xterm-host .xterm-viewport {
+  background-color: transparent !important;
+  scrollbar-color: #424242 transparent;
+  scrollbar-width: thin;
+}
+
+.ne-xterm-host .xterm-screen {
+  border-radius: 6px;
+}
+
+.ne-xterm-host .xterm-helper-textarea {
+  opacity: 0;
+}
+
+.ne-xterm-host .xterm-cursor-layer .xterm-cursor {
+  animation: neTerminalBlink 1.05s steps(2, start) infinite;
+}
+
+.ne-xterm-host .xterm-selection div {
+  background-color: rgba(38, 79, 120, 0.65) !important;
+}
+
+@keyframes neTerminalBlink {
+  0%, 45% { opacity: 1; }
+  46%, 100% { opacity: 0; }
+}

@@ -49,7 +49,7 @@ const projectService = new ProjectService();
 const deviceService = new DeviceService();
 const buildService = new BuildService();
 const modelService = new ModelService();
-const terminalService = new TerminalService();
+const terminalService = new TerminalService(projectService);
 
 // ─── WebSocket ────────────────────────────────────────────────────────────────
 
