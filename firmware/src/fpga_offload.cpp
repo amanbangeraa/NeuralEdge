@@ -163,7 +163,22 @@ bool fpga_offload_send_command(const FpgaNpuCommand& cmd, uint32_t timeout_ms) {
 
     fpga_offload_flush_rx();
     if (!uart_write_all(packet, sizeof(packet), timeout_ms)) return false;
-    return wait_status(FPGA_STATUS_ACK_OK, timeout_ms);
+    if (!wait_status(FPGA_STATUS_ACK_OK, timeout_ms)) return false;
+
+    // Control-only ops (PING, RESET, ARGMAX, RELU, RELU6) have no weight/input/output
+    // phases — the FPGA goes straight to S_DONE_SEND after ACK.
+    // Drain that DONE byte here so it doesn't leak into the next operation.
+    uint8_t op = cmd.op;
+    bool control_only = (op == FPGA_OP_PING   || op == FPGA_OP_RESET  ||
+                         op == FPGA_OP_ARGMAX  || op == FPGA_OP_RELU   ||
+                         op == FPGA_OP_RELU6);
+    if (control_only) {
+        uint8_t done = 0;
+        uart_read_bytes(FPGA_UART_NUM, &done, 1, pdMS_TO_TICKS(200));
+        // don't fail if DONE doesn't arrive — flush and continue
+        fpga_offload_flush_rx();
+    }
+    return true;
 }
 
 bool fpga_offload_load_weights(const uint8_t* weights, size_t len, uint32_t timeout_ms) {
@@ -172,6 +187,20 @@ bool fpga_offload_load_weights(const uint8_t* weights, size_t len, uint32_t time
     if (len == 0) return true;
 
     if (!fpga_spi_write(weights, len)) return false;
+    return wait_status(FPGA_STATUS_ACK_OK, timeout_ms);
+}
+
+// Send two non-contiguous SPI chunks as one logical weight stream.
+// The FPGA's SPI address counter persists across CS cycles within the same
+// weight phase, so part1 (weights) followed by part2 (biases) lands correctly.
+bool fpga_offload_load_weights_two(const uint8_t* part1, size_t len1,
+                                   const uint8_t* part2, size_t len2,
+                                   uint32_t timeout_ms) {
+    if (!s_ready) return false;
+    // Single CS assertion for both buffers — FPGA sees one contiguous stream.
+    // This prevents the SPI 'done' signal from firing after part1 alone.
+    uart_flush_input(FPGA_UART_NUM);
+    if (!fpga_spi_write2(part1, len1, part2, len2)) return false;
     return wait_status(FPGA_STATUS_ACK_OK, timeout_ms);
 }
 

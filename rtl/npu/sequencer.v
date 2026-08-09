@@ -149,6 +149,9 @@ module sequencer #(
     reg [7:0]  out_data_r;
     reg [31:0] bias_word;
     reg [1:0]  bias_byte_sel;
+    reg        core_started_r;  // ensures core_start is a one-cycle pulse
+    // Watchdog: if core takes >10M cycles (~100ms@100MHz), skip to DONE
+    reg [23:0] compute_wdog;
 
     wire use_cached_weights = (flags_r & FLAG_USE_CACHED_WEIGHTS) != 0;
     wire stream_input       = (flags_r & FLAG_STREAM_INPUT) != 0;
@@ -217,6 +220,8 @@ module sequencer #(
             pad_h_r <= 0; pad_w_r <= 0;
             in_count <= 0; out_count <= 0; out_data_r <= 0;
             bias_word <= 0; bias_byte_sel <= 0;
+            core_started_r <= 0;
+            compute_wdog <= 0;
         end else begin
             tx_start <= 0;
             spi_load_start <= 0;
@@ -318,9 +323,10 @@ module sequencer #(
                         state <= S_DONE_SEND;
                     else if (stream_input && (in_act_bytes_r != 0))
                         state <= S_INPUT;
-                    else if (op_compute)
+                    else if (op_compute) begin
                         state <= S_COMPUTE;
-                    else
+                        core_started_r <= 0;
+                    end else
                         state <= S_DONE_SEND;
                 end
             end
@@ -347,22 +353,28 @@ module sequencer #(
                         state <= S_COMPUTE;
                     else
                         state <= S_DONE_SEND;
+                    core_started_r <= 0;  // arm the one-shot
                 end
             end
 
             S_COMPUTE: begin
-                core_start <= 1;
-                state <= core_done ? S_OUT_PRIME : S_COMPUTE;
-                if (core_done) begin
-                    out_count <= 0;
-                    out_raddr <= 0;
+                if (!core_started_r) begin
+                    core_start     <= 1;
+                    core_started_r <= 1;
+                    compute_wdog   <= 0;
+                end else begin
+                    compute_wdog <= compute_wdog + 1'b1;
                 end
+                if (core_done || compute_wdog == 24'hFFFFFF)
+                    state <= S_OUT_PRIME;
             end
 
             S_OUT_PRIME: begin
                 if (!stream_output || (out_act_bytes_r == 0)) begin
                     state <= S_DONE_SEND;
                 end else begin
+                    out_count <= 0;
+                    out_raddr <= 0;
                     out_ren <= 1;
                     out_raddr <= out_count[OUT_AW-1:0];
                     state <= S_OUT_SEND;

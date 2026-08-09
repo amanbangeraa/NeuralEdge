@@ -54,7 +54,7 @@ dense_layers = [l for l in model.layers if isinstance(l, tf.keras.layers.Dense)]
 dense_layers[0].set_weights([w1.T, b1])
 dense_layers[1].set_weights([w2.T, b2])
 dense_layers[2].set_weights([w3.T, b3])
-print("Weights loaded into Keras model ✓")
+print("Weights loaded into Keras model OK")
 
 # Quick sanity check
 zeros_out = model(tf.zeros([1, 1024])).numpy()
@@ -65,7 +65,7 @@ print(f"  0.5 input    -> logits: {ones_out[0]}   class: {np.argmax(ones_out)}")
 # Save SavedModel for TFLite converter
 saved_dir = 'saved_model_thermal_tmp'
 model.export(saved_dir)
-print(f"SavedModel saved → {saved_dir}/")
+print(f"SavedModel saved -> {saved_dir}/")
 
 # Representative dataset: random float32 in [0,1] range (thermal pixel values)
 # Real range is 0-255 normalised to 0-1 (8-bit thermal camera)
@@ -75,11 +75,15 @@ def representative_dataset():
         sample = rng.random((1, 1024), dtype=np.float32)
         yield [sample]
 
-print("Running full-int8 quantization...")
+print("Running full-int8 quantization (per-tensor weights for FPGA compatibility)...")
 converter = tf.lite.TFLiteConverter.from_saved_model(saved_dir)
 converter.optimizations = [tf.lite.Optimize.DEFAULT]
 converter.representative_dataset = representative_dataset
 converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+# Force per-tensor (not per-channel) weight quantization so the FPGA's
+# single requant multiplier per layer is correct.
+converter.target_spec.experimental_supported_backends = ["arm", "x86"]
+converter._experimental_disable_per_channel = True
 converter.inference_input_type  = tf.int8
 converter.inference_output_type = tf.int8
 tflite_model = converter.convert()
@@ -87,16 +91,16 @@ tflite_model = converter.convert()
 out_path = 'model_thermal_int8.tflite'
 with open(out_path, 'wb') as f:
     f.write(tflite_model)
-print(f"✓ Saved → {out_path}  ({len(tflite_model)//1024} KB)")
+print("Saved -> %s  (%d KB)" % (out_path, len(tflite_model)//1024))
 
 # Verify int8 model
 interp = tf.lite.Interpreter(out_path)
 interp.allocate_tensors()
 in_det  = interp.get_input_details()[0]
 out_det = interp.get_output_details()[0]
-print(f"  Input  dtype: {in_det['dtype'].__name__}  shape: {in_det['shape']}")
-print(f"  Input  scale/zp: {in_det['quantization']}")
-print(f"  Output dtype: {out_det['dtype'].__name__}  shape: {out_det['shape']}")
+print("  Input  dtype: %s  shape: %s" % (in_det['dtype'].__name__, in_det['shape']))
+print("  Input  scale/zp: %s" % str(in_det['quantization']))
+print("  Output dtype: %s  shape: %s" % (out_det['dtype'].__name__, out_det['shape']))
 
 # Run same test through int8
 scale, zp = in_det['quantization']
@@ -104,12 +108,12 @@ test_in = np.clip(np.round(np.zeros((1,1024), np.float32) / scale + zp), -128, 1
 interp.set_tensor(in_det['index'], test_in)
 interp.invoke()
 int8_out = interp.get_tensor(out_det['index'])
-print(f"  zeros input int8 -> raw output: {int8_out}  class: {np.argmax(int8_out)}")
-print(f"  (float ref class: {np.argmax(zeros_out)})")
+print("  zeros input int8 -> raw output: %s  class: %d" % (int8_out, np.argmax(int8_out)))
+print("  (float ref class: %d)" % np.argmax(zeros_out))
 
 if np.argmax(int8_out) == np.argmax(zeros_out):
-    print("✓ Float and int8 agree on class")
+    print("OK Float and int8 agree on class")
 else:
-    print("⚠ Class mismatch — quantization may have degraded accuracy")
+    print("MISMATCH - quantization may have degraded accuracy")
 
 print("\nDone. Upload model_thermal_int8.tflite to the ESP32.")

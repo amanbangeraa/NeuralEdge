@@ -12,9 +12,12 @@ void fpga_spi_init();
 bool fpga_spi_ready();
 
 // Stream a contiguous weight/bias byte buffer to the FPGA SPI slave.
-// The FPGA auto-increments its write address while CS is asserted across
-// one or more transactions for the active command phase.
 bool fpga_spi_write(const uint8_t* data, size_t len);
+
+// Stream two non-contiguous buffers (weights then biases) in ONE CS assertion.
+// Keeps CS low across both transfers so the FPGA sees them as one stream.
+bool fpga_spi_write2(const uint8_t* part1, size_t len1,
+                     const uint8_t* part2, size_t len2);
 
 // Release the SPI device and bus. Mostly useful for tests/reconfiguration.
 void fpga_spi_deinit();

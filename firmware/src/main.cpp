@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <LittleFS.h>
+#include <ArduinoOTA.h>
 
 #include "config.h"
 #include "http_server.h"
@@ -81,10 +82,20 @@ void setup() {
     // 4. HTTP server
     http_server_start();
     Serial.println("[HTTP] Server started");
+
+    // 5. OTA (allows wireless firmware updates — no BOOT button needed)
+    ArduinoOTA.setHostname("NeuralEdge");
+    ArduinoOTA.onStart([]()  { Serial.println("[OTA] Start"); });
+    ArduinoOTA.onEnd([]()    { Serial.println("[OTA] Done — rebooting"); });
+    ArduinoOTA.onError([](ota_error_t e) {
+        Serial.printf("[OTA] Error %u\n", e);
+    });
+    ArduinoOTA.begin();
+    Serial.println("[OTA] Ready");
     Serial.println("=================================");
 }
 
 void loop() {
-    // HTTP server is handled via AsyncWebServer callbacks
+    ArduinoOTA.handle();
     delay(10);
 }

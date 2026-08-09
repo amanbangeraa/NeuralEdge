@@ -60,8 +60,8 @@ static uint32_t fb_vec_elem(const uint8_t* buf, uint32_t vec_off,
 static uint32_t fb_vec_len(const uint8_t* buf, uint32_t vec_off) {
     if (!fb_check(vec_off, 4)) return 0;
     uint32_t len = fb_u32(buf, vec_off);
-    // Sanity: no vector can have more entries than the file size / 4
-    if (len > g_buf_size / 4) return 0;
+    // Sanity: vector data must fit in the file
+    if (len > 0 && !fb_check(vec_off + 4, len)) return 0;
     return len;
 }
 
@@ -108,15 +108,17 @@ static bool parse_tensor(const uint8_t* buf, size_t buf_size,
                           TfgTensor* out) {
     memset(out, 0, sizeof(*out));
 
-    // field 0 = name (string, skip)
-    // field 1 = type (int8 enum)
-    uint32_t type_pos = fb_table_field(buf, tensor_table, 1);
-    // field 2 = shape (vector<int32>)
-    uint32_t shape_pos = fb_table_field(buf, tensor_table, 2);
-    // field 3 = buffer index (uint32)
-    uint32_t buf_idx_pos = fb_table_field(buf, tensor_table, 3);
+    // TFLite Tensor table fields (from schema):
+    // field 0 = shape (vector<int32>)
+    // field 1 = type  (int8 enum, 1 byte)
+    // field 2 = buffer index (uint32)
+    // field 3 = name (string, skip)
     // field 5 = quantization (QuantizationParameters table)
-    uint32_t quant_pos = fb_table_field(buf, tensor_table, 5);
+    // field 7 = shape_signature (vector<int32>, may have -1 for dynamic dims)
+    uint32_t shape_pos  = fb_table_field(buf, tensor_table, 0);
+    uint32_t type_pos   = fb_table_field(buf, tensor_table, 1);
+    uint32_t buf_idx_pos= fb_table_field(buf, tensor_table, 2);
+    uint32_t quant_pos  = fb_table_field(buf, tensor_table, 4);
 
     if (shape_pos) {
         uint32_t shape_vec = fb_indirect(buf, shape_pos);
@@ -129,23 +131,39 @@ static bool parse_tensor(const uint8_t* buf, size_t buf_size,
     // Quantization
     out->quant.scale = 1.0f;
     out->quant.zero_point = 0;
+    out->scale_vec_offset = 0;
+    out->scale_vec_len    = 0;
     if (quant_pos) {
         uint32_t qt = fb_indirect(buf, quant_pos);
-        // scale vector (field 1)
-        uint32_t scale_pos = fb_table_field(buf, qt, 1);
-        // zero_point vector (field 2)
-        uint32_t zp_pos = fb_table_field(buf, qt, 2);
+        // QuantizationParameters table fields:
+        // field 2 = scale (vector<float>)
+        // field 3 = zero_point (vector<int64>)
+        uint32_t scale_pos = fb_table_field(buf, qt, 2);
+        uint32_t zp_pos    = fb_table_field(buf, qt, 3);
         if (scale_pos) {
             uint32_t sv = fb_indirect(buf, scale_pos);
-            if (fb_vec_len(buf, sv) > 0) {
-                uint32_t f = fb_vec_elem(buf, sv, 0, 4);
-                memcpy(&out->quant.scale, buf + f, sizeof(float));
+            uint32_t n  = fb_vec_len(buf, sv);
+            if (n > 0) {
+                // Store per-channel info regardless
+                out->scale_vec_offset = sv + 4; // pointer to first float
+                out->scale_vec_len    = n;
+                // Per-tensor scale = first entry (may be 0 for per-channel tensors)
+                float s = 0.0f;
+                memcpy(&s, buf + (sv + 4), sizeof(float));
+                out->quant.scale = (s > 0.0f) ? s : 1.0f;
             }
         }
         if (zp_pos) {
             uint32_t zpv = fb_indirect(buf, zp_pos);
-            if (fb_vec_len(buf, zpv) > 0)
-                out->quant.zero_point = fb_i32(buf, fb_vec_elem(buf, zpv, 0, 8));
+            if (fb_vec_len(buf, zpv) > 0) {
+                // zero_point is stored as int64 (8 bytes each)
+                uint32_t zp_elem = fb_vec_elem(buf, zpv, 0, 8);
+                if (fb_check(zp_elem, 8)) {
+                    int64_t zp64 = 0;
+                    memcpy(&zp64, buf + zp_elem, 8);
+                    out->quant.zero_point = (int32_t)zp64;
+                }
+            }
         }
     }
 
@@ -187,22 +205,27 @@ static bool parse_op(const uint8_t* buf, size_t buf_size,
     out->stride_w = 1; out->stride_h = 1;
     out->dilation_w = 1; out->dilation_h = 1;
 
-    // field 0 = opcode_index
+    // field 0 = opcode_index (uint32, default=0 when absent — FlatBuffers omits default values)
     uint32_t opc_pos = fb_table_field(buf, op_table, 0);
-    if (opc_pos) {
-        uint32_t opc_idx = fb_u32(buf, opc_pos);
+    uint32_t opc_idx = opc_pos ? fb_u32(buf, opc_pos) : 0;  // default is 0
+    {
         uint32_t nop = fb_vec_len(buf, opcodes_vec);
         if (opc_idx < nop) {
             uint32_t oc_off_pos = fb_vec_elem(buf, opcodes_vec, opc_idx, 4);
             uint32_t oc_table   = fb_indirect(buf, oc_off_pos);
-            // OperatorCode.builtin_code field 0 (int8 deprecated) or
-            // field 4 (int32 for ops >= 127). Use field 4 first.
-            uint32_t bc32_pos = fb_table_field(buf, oc_table, 4);
+            // OperatorCode fields (from TFLite schema):
+            // field 0 = deprecated_builtin_code (int8/uint8)
+            // field 1 = custom_code (string)
+            // field 2 = version (int32)
+            // field 3 = builtin_code (int32, canonical)
+            uint32_t bc32_pos = fb_table_field(buf, oc_table, 3);
+            uint32_t bc8_pos  = fb_table_field(buf, oc_table, 0);
             if (bc32_pos) {
                 out->op_code = fb_i32(buf, bc32_pos);
+            } else if (bc8_pos) {
+                out->op_code = (int32_t)(buf[bc8_pos]);
             } else {
-                uint32_t bc8_pos = fb_table_field(buf, oc_table, 0);
-                out->op_code = bc8_pos ? (int32_t)(buf[bc8_pos]) : -1;
+                out->op_code = 0;
             }
         }
     }
@@ -263,16 +286,12 @@ bool tflite_graph_load(const char* path, TfgGraph* graph) {
     }
     graph->buf = (uint8_t*)malloc(graph->buf_size);
     if (!graph->buf) {
-        // Try largest available block — heap may be fragmented by WiFi stack
-        size_t max_block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-        Serial.printf("[TFG] malloc failed for %u bytes, largest block: %u, free heap: %u\n",
-                      (unsigned)graph->buf_size, (unsigned)max_block, (unsigned)ESP.getFreeHeap());
+        Serial.printf("[TFG] malloc failed: %u bytes requested, heap free: %u\n",
+                      (unsigned)graph->buf_size, (unsigned)ESP.getFreeHeap());
         f.close(); return false;
     }
     size_t rd = f.read(graph->buf, graph->buf_size);
     f.close();
-    Serial.printf("[TFG] Read %u/%u bytes, heap free: %u\n",
-                  (unsigned)rd, (unsigned)graph->buf_size, (unsigned)ESP.getFreeHeap());
     if (rd != graph->buf_size) {
         Serial.println("[TFG] Incomplete read");
         free(graph->buf); graph->buf = nullptr; return false;
@@ -291,15 +310,16 @@ bool tflite_graph_load(const char* path, TfgGraph* graph) {
     // Root table = Model
     uint32_t model = fb_indirect(buf, 0);
 
-    // Model.operator_codes  = field 0
-    // Model.subgraphs        = field 2
-    // Model.buffers          = field 3
-    uint32_t opcodes_fp  = fb_table_field(buf, model, 0);
+    // Model table fields (from TFLite FlatBuffer schema):
+    // field 0 = version (uint32, skip)
+    // field 1 = operator_codes (vector<OperatorCode>)
+    // field 2 = subgraphs (vector<SubGraph>)
+    // field 3 = description (string, skip)
+    // field 4 = buffers (vector<Buffer>)
+    uint32_t opcodes_fp  = fb_table_field(buf, model, 1);
     uint32_t subgraphs_fp= fb_table_field(buf, model, 2);
-    uint32_t buffers_fp  = fb_table_field(buf, model, 3);
+    uint32_t buffers_fp  = fb_table_field(buf, model, 4);
 
-    Serial.printf("[TFG] model@%u opcodes@%u subgraphs@%u buffers@%u\n",
-                  model, opcodes_fp, subgraphs_fp, buffers_fp);
     if (!opcodes_fp || !subgraphs_fp || !buffers_fp) {
         Serial.println("[TFG] Missing required model fields");
         free(graph->buf); graph->buf = nullptr; return false;
@@ -367,9 +387,8 @@ bool tflite_graph_load(const char* path, TfgGraph* graph) {
         }
     }
 
-    Serial.printf("[TFG] Parsed: %d tensors, %d ops, %d inputs, %d outputs\n",
-                  graph->num_tensors, graph->num_ops,
-                  graph->num_inputs, graph->num_outputs);
+    Serial.printf("[TFG] Loaded: %d tensors, %d ops\n",
+                  graph->num_tensors, graph->num_ops);
     return true;
 }
 
@@ -456,6 +475,16 @@ int tflite_graph_run(TfgGraph* graph,
     quantize_input(input_f32, s_act_a, in_elems,
                    in_tensor->quant.scale, in_tensor->quant.zero_point);
 
+    // Flush any stale FPGA TX bytes (leftover from a previous failed or partial
+    // inference) then send RESET so the sequencer is guaranteed to be in S_IDLE.
+    {
+        fpga_offload_flush_rx();
+        FpgaNpuCommand rst{};
+        rst.op = FPGA_OP_RESET;
+        fpga_offload_send_command(rst, 400);   // best-effort, ignore result
+        fpga_offload_flush_rx();
+    }
+
     // s_act_a = current activation (input), s_act_b = scratch output
     uint8_t* cur = s_act_a;
     uint8_t* nxt = s_act_b;
@@ -490,29 +519,53 @@ int tflite_graph_run(TfgGraph* graph,
             cmd.M            = M;
             cmd.N            = 1;
             cmd.K            = K;
-            cmd.weight_bytes = w_tensor->data_size;
+            cmd.flags = FPGA_FLAG_STREAM_INPUT | FPGA_FLAG_STREAM_OUTPUT;
+            size_t bias_bytes = b_tensor ? (size_t)M * 4 : 0;
+            cmd.weight_bytes  = w_tensor->data_size + (uint32_t)bias_bytes;
             if (b_tensor) cmd.flags |= FPGA_FLAG_HAS_BIAS;
             cmd.in_act_bytes  = cur_size;
             cmd.out_act_bytes = M;
             cmd.input_zero_point  = (int8_t)in_tensor->quant.zero_point;
             cmd.output_zero_point = o_tensor ? (int8_t)o_tensor->quant.zero_point : 0;
-            // requant: compute multiplier/shift from scale chain
-            float eff_scale = (in_tensor->quant.scale * (w_tensor ? w_tensor->quant.scale : 1.0f))
-                            / (o_tensor ? o_tensor->quant.scale : 1.0f);
-            // simple approximation: multiplier as fixed-point Q31
-            int shift = 0;
-            float m = eff_scale;
-            while (m < 0.5f && shift < 31) { m *= 2.0f; shift++; }
-            cmd.requant_multiplier = (int32_t)(m * (float)(1 << 30));
-            cmd.requant_shift      = (int8_t)shift;
+            {
+                double eff_scale = ((double)in_tensor->quant.scale
+                                    * (w_tensor ? (double)w_tensor->quant.scale : 1.0))
+                                 / (o_tensor ? (double)o_tensor->quant.scale : 1.0);
+                int32_t shift = 0;
+                double m = eff_scale;
+                if (m > 0.0) {
+                    while (m < 0.5 && shift < 31) { m *= 2.0; shift++; }
+                    while (m >= 1.0)               { m /= 2.0; shift--; }
+                }
+                cmd.requant_multiplier = (int32_t)round(m * (double)(1u << 30));
+                cmd.requant_shift      = (int8_t)shift;
+            }
             cmd.act_min = -128; cmd.act_max = 127;
 
-            const uint8_t* weights = graph->buf + w_tensor->data_offset;
-            if (!fpga_offload_run_layer(cmd,
-                    weights, w_tensor->data_size,
-                    cur, cur_size,
-                    nxt, M, 2000)) {
-                if (err_out) snprintf(err_out, err_len, "FPGA FC op %d failed", op_i);
+            // Phase 1: send command, await ACK
+            if (!fpga_offload_send_command(cmd, 2000)) {
+                if (err_out) snprintf(err_out, err_len, "FPGA FC op %d cmd failed", op_i);
+                return -1;
+            }
+            // Phase 2: stream weights then bias over SPI (two writes, no malloc needed)
+            {
+                const uint8_t* w_ptr = graph->buf + w_tensor->data_offset;
+                const uint8_t* b_ptr = (b_tensor && bias_bytes > 0)
+                                       ? graph->buf + b_tensor->data_offset : nullptr;
+                if (!fpga_offload_load_weights_two(w_ptr, w_tensor->data_size,
+                                                   b_ptr, bias_bytes, 2000)) {
+                    if (err_out) snprintf(err_out, err_len, "FPGA FC op %d spi failed", op_i);
+                    return -1;
+                }
+            }
+            // Phase 3: stream input activations, await ACK
+            if (!fpga_offload_stream_input(cur, cur_size, 2000)) {
+                if (err_out) snprintf(err_out, err_len, "FPGA FC op %d input failed", op_i);
+                return -1;
+            }
+            // Phase 4+5: read output activations + DONE
+            if (!fpga_offload_read_output(nxt, M, 2000)) {
+                if (err_out) snprintf(err_out, err_len, "FPGA FC op %d output failed", op_i);
                 return -1;
             }
             cur_size = M;
@@ -543,30 +596,62 @@ int tflite_graph_run(TfgGraph* graph,
 
             FpgaNpuCommand cmd{};
             cmd.op         = FPGA_OP_DWCONV;
+            cmd.flags      = FPGA_FLAG_STREAM_INPUT | FPGA_FLAG_STREAM_OUTPUT;
             cmd.M          = oC; cmd.N = oH * oW; cmd.K = kH * kW;
             cmd.in_h = H; cmd.in_w = W;
             cmd.kernel_h = kH; cmd.kernel_w = kW;
             cmd.stride_h = op->stride_h; cmd.stride_w = op->stride_w;
             cmd.pad_h = (op->pad_type == 1) ? kH / 2 : 0;
             cmd.pad_w = (op->pad_type == 1) ? kW / 2 : 0;
-            cmd.weight_bytes  = w_tensor->data_size;
+            cmd.weight_bytes  = w_tensor->data_size + (uint32_t)(b_tensor ? (size_t)oC * 4 : 0);
+            if (b_tensor) cmd.flags |= FPGA_FLAG_HAS_BIAS;
             cmd.in_act_bytes  = cur_size;
             cmd.out_act_bytes = out_sz;
             cmd.input_zero_point  = (int8_t)in_tensor->quant.zero_point;
             cmd.output_zero_point = o_tensor ? (int8_t)o_tensor->quant.zero_point : 0;
-            float eff_scale = (in_tensor->quant.scale * w_tensor->quant.scale)
-                            / (o_tensor ? o_tensor->quant.scale : 1.0f);
-            int shift = 0; float m = eff_scale;
-            while (m < 0.5f && shift < 31) { m *= 2.0f; shift++; }
-            cmd.requant_multiplier = (int32_t)(m * (float)(1 << 30));
-            cmd.requant_shift = (int8_t)shift;
+            {
+                double eff_scale = ((double)in_tensor->quant.scale
+                                    * (double)w_tensor->quant.scale)
+                                 / (o_tensor ? (double)o_tensor->quant.scale : 1.0);
+                int32_t shift = 0;
+                double m = eff_scale;
+                if (m > 0.0) {
+                    while (m < 0.5 && shift < 31) { m *= 2.0; shift++; }
+                    while (m >= 1.0)               { m /= 2.0; shift--; }
+                }
+                cmd.requant_multiplier = (int32_t)round(m * (double)(1u << 30));
+                cmd.requant_shift = (int8_t)shift;
+            }
             cmd.act_min = -128; cmd.act_max = 127;
 
-            if (!fpga_offload_run_layer(cmd,
-                    graph->buf + w_tensor->data_offset, w_tensor->data_size,
-                    cur, cur_size, nxt, out_sz, 2000)) {
-                if (err_out) snprintf(err_out, err_len, "FPGA DWConv op %d failed", op_i);
-                return -1;
+            {
+                size_t dw_bias_bytes = b_tensor ? (size_t)oC * 4 : 0;
+                // Phase 1: send command
+                if (!fpga_offload_send_command(cmd, 2000)) {
+                    if (err_out) snprintf(err_out, err_len, "FPGA DWConv op %d cmd failed", op_i);
+                    return -1;
+                }
+                // Phase 2: stream weights then bias (two SPI writes, no malloc)
+                {
+                    const uint8_t* w_ptr = graph->buf + w_tensor->data_offset;
+                    const uint8_t* b_ptr = (b_tensor && dw_bias_bytes > 0)
+                                           ? graph->buf + b_tensor->data_offset : nullptr;
+                    if (!fpga_offload_load_weights_two(w_ptr, w_tensor->data_size,
+                                                       b_ptr, dw_bias_bytes, 2000)) {
+                        if (err_out) snprintf(err_out, err_len, "FPGA DWConv op %d spi failed", op_i);
+                        return -1;
+                    }
+                }
+                // Phase 3: input activations
+                if (!fpga_offload_stream_input(cur, cur_size, 2000)) {
+                    if (err_out) snprintf(err_out, err_len, "FPGA DWConv op %d input failed", op_i);
+                    return -1;
+                }
+                // Phase 4+5: output activations + DONE
+                if (!fpga_offload_read_output(nxt, out_sz, 2000)) {
+                    if (err_out) snprintf(err_out, err_len, "FPGA DWConv op %d output failed", op_i);
+                    return -1;
+                }
             }
             cur_size = out_sz;
             in_tensor = o_tensor;
@@ -585,11 +670,12 @@ int tflite_graph_run(TfgGraph* graph,
 
             FpgaNpuCommand cmd{};
             cmd.op            = (op->op_code == TFLITE_OP_MAX_POOL_2D) ? FPGA_OP_MAXPOOL : FPGA_OP_AVGPOOL;
+            cmd.flags         = FPGA_FLAG_STREAM_INPUT | FPGA_FLAG_STREAM_OUTPUT | FPGA_FLAG_USE_CACHED_WEIGHTS;
             cmd.kernel_h      = op->stride_h; // pool size ≈ stride for typical models
             cmd.kernel_w      = op->stride_w;
             cmd.stride_h      = op->stride_h;
             cmd.stride_w      = op->stride_w;
-            cmd.weight_bytes  = 0; cmd.flags |= FPGA_FLAG_USE_CACHED_WEIGHTS;
+            cmd.weight_bytes  = 0;
             cmd.in_act_bytes  = cur_size;
             cmd.out_act_bytes = out_elems;
             cmd.input_zero_point  = (int8_t)in_tensor->quant.zero_point;
@@ -608,18 +694,14 @@ int tflite_graph_run(TfgGraph* graph,
         }
 
         case TFLITE_OP_RESHAPE:
-            // No data transformation — just update cur_size from output tensor shape
+            // No data transformation — just update cur_size and in_tensor metadata.
+            // cur already points to the correct data; do NOT touch the pointers.
             if (o_tensor) {
                 size_t n = 1;
                 for (int d = 0; d < o_tensor->ndim; d++) n *= o_tensor->shape[d];
-                cur_size = n;
+                cur_size  = n;
                 in_tensor = o_tensor;
             }
-            // buf pointers unchanged
-            { uint8_t* tmp = cur; cur = nxt; nxt = tmp; cur = nxt; } // no-op swap trick
-            cur = nxt = (cur == s_act_a ? s_act_a : s_act_b); // keep cur valid
-            // Actually: Reshape doesn't change the buffer, just metadata.
-            // cur already points to correct data — just update in_tensor.
             break;
 
         case TFLITE_OP_SOFTMAX: {
@@ -660,9 +742,32 @@ int tflite_graph_run(TfgGraph* graph,
         }
     }
 
-    // Argmax on final activation
-    int best = 0;
-    for (size_t i = 1; i < cur_size; i++)
-        if ((int8_t)cur[i] > (int8_t)cur[best]) best = (int)i;
-    return best;
+    // Dequantize final activations to float, then argmax.
+    // Doing argmax on raw int8 bytes is wrong when output_zero_point != 0
+    // because the zero-point shifts all values, corrupting the class index.
+    {
+        TfgTensor* out_tensor = &graph->tensors[graph->outputs[0]];
+        float out_scale = out_tensor->quant.scale;
+        int32_t out_zp  = out_tensor->quant.zero_point;
+
+        // Guard against cur_size being unreasonably large
+        if (cur_size == 0) {
+            if (err_out) snprintf(err_out, err_len, "empty output buffer");
+            return -1;
+        }
+
+        float best_val = ((int8_t)cur[0] - out_zp) * out_scale;
+        int   best     = 0;
+        for (size_t i = 1; i < cur_size; i++) {
+            float v = ((int8_t)cur[i] - out_zp) * out_scale;
+            if (v > best_val) { best_val = v; best = (int)i; }
+        }
+
+        Serial.printf("[TFG] Output (dequant): ");
+        for (size_t i = 0; i < cur_size && i < 8; i++)
+            Serial.printf("%.3f ", ((int8_t)cur[i] - out_zp) * out_scale);
+        Serial.printf("-> class %d\n", best);
+
+        return best;
+    }
 }

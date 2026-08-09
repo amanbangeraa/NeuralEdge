@@ -42,6 +42,11 @@ struct TfgTensor {
     uint32_t data_offset; // byte offset of data in flatbuffer (0 = variable)
     uint32_t data_size;   // byte size of data buffer
     TfgQuantParams quant;
+    // Per-channel quantization (for weight tensors); scale_vec_offset points
+    // to the raw float32 vector inside the flatbuffer (scale_vec_len entries).
+    // When scale_vec_len > 1, per-channel scales are used.
+    uint32_t scale_vec_offset; // flatbuffer offset of first float in scale vector
+    uint32_t scale_vec_len;    // number of per-channel scale entries (0 = not present)
     bool     is_variable; // true for activation tensors (no static data)
 };
 

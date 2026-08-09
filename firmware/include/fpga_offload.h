@@ -65,6 +65,9 @@ void fpga_offload_build_packet(const FpgaNpuCommand& cmd,
 
 bool fpga_offload_send_command(const FpgaNpuCommand& cmd, uint32_t timeout_ms);
 bool fpga_offload_load_weights(const uint8_t* weights, size_t len, uint32_t timeout_ms);
+bool fpga_offload_load_weights_two(const uint8_t* part1, size_t len1,
+                                   const uint8_t* part2, size_t len2,
+                                   uint32_t timeout_ms);
 bool fpga_offload_stream_input(const uint8_t* input, size_t len, uint32_t timeout_ms);
 bool fpga_offload_read_output(uint8_t* output, size_t len, uint32_t timeout_ms);
 

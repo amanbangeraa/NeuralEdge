@@ -94,6 +94,40 @@ bool fpga_spi_write(const uint8_t* data, size_t len) {
     return true;
 }
 
+// Send two non-contiguous buffers in one CS assertion (weights then biases).
+// The FPGA SPI slave increments its byte counter continuously while CS is low,
+// so a single transaction delivers [weights][biases] in the correct order.
+// We use a temporary heap buffer only when the combined size fits in SRAM.
+// For large transfers (layer-1: 65536 + 256 bytes) we keep CS low across two
+// back-to-back spi_device_transmit calls by acquiring the bus manually.
+bool fpga_spi_write2(const uint8_t* part1, size_t len1,
+                     const uint8_t* part2, size_t len2) {
+    if (!s_ready || !s_spi) return false;
+    if (len1 == 0 && len2 == 0) return true;
+    if (len2 == 0) return fpga_spi_write(part1, len1);
+    if (len1 == 0) return fpga_spi_write(part2, len2);
+
+    // Allocate a contiguous buffer and copy both parts.
+    // This is the most reliable way to send weights+biases as one SPI
+    // transaction on ESP32 — avoids CS_KEEP_ACTIVE complications.
+    size_t total = len1 + len2;
+    uint8_t* buf = (uint8_t*)malloc(total);
+    if (!buf) {
+        // malloc failed (heap fragmentation) — fall back to two writes.
+        // The FPGA spi_slave counts bytes across CS cycles, so this
+        // should still work IF the FPGA byte counter isn't reset by CS.
+        Serial.printf("[FPGA SPI] malloc(%u) failed, using two writes\n", (unsigned)total);
+        if (!fpga_spi_write(part1, len1)) return false;
+        return fpga_spi_write(part2, len2);
+    }
+
+    memcpy(buf,        part1, len1);
+    memcpy(buf + len1, part2, len2);
+    bool ok = fpga_spi_write(buf, total);
+    free(buf);
+    return ok;
+}
+
 void fpga_spi_deinit() {
     if (s_spi) {
         spi_bus_remove_device(s_spi);

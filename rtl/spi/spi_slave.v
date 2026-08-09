@@ -72,35 +72,30 @@ module spi_slave #(
     reg [2:0] bit_ctr;       // 0..7
     reg [7:0] shift_reg;     // MSB-first
 
-    // waddr / byte_count are reset by load_start (from sequencer phase 1)
-    // and also on rst.  They persist across CS deassertions so the ESP32
-    // can split a weight stream into multiple SPI transactions.
+    // waddr / byte_count reset on rst or load_start; increment on each received byte.
+    // Combined with bit/byte assembly to avoid multi-driver on waddr/byte_count.
     always @(posedge clk or posedge rst) begin
         if (rst) begin
             waddr      <= 0;
             byte_count <= 0;
+            bit_ctr    <= 0;
+            shift_reg  <= 0;
+            wdata      <= 0;
+            wren       <= 0;
         end else if (load_start) begin
             waddr      <= 0;
             byte_count <= 0;
-        end
-    end
-
-    // On each SCK rising edge: shift in MOSI.  After 8 bits, emit a write.
-    always @(posedge clk or posedge rst) begin
-        if (rst) begin
-            bit_ctr   <= 0;
-            shift_reg <= 0;
-            wdata     <= 0;
-            wren      <= 0;
+            bit_ctr    <= 0;
+            shift_reg  <= 0;
+            wdata      <= 0;
+            wren       <= 0;
         end else if (cs_active & sck_rise) begin
             shift_reg <= {shift_reg[6:0], mosi_sync};
             wren      <= 0;
             if (bit_ctr == 3'd7) begin
-                // full byte assembled -> write to BRAM
-                bit_ctr <= 0;
-                wdata   <= {shift_reg[6:0], mosi_sync};
-                wren    <= 1;
-                // advance address + byte counter (registered next cycle)
+                bit_ctr    <= 0;
+                wdata      <= {shift_reg[6:0], mosi_sync};
+                wren       <= 1;
                 waddr      <= waddr + 1'b1;
                 byte_count <= byte_count + 1'b1;
             end else begin

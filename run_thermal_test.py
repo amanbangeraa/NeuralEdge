@@ -4,6 +4,17 @@ from PIL import Image
 
 IP = '10.26.250.44'
 
+# Auto-detect IP (STA or AP fallback)
+import requests as _req
+for _candidate in ['10.26.250.44', '192.168.4.1']:
+    try:
+        if _req.get(f'http://{_candidate}/status', timeout=3).status_code == 200:
+            IP = _candidate
+            break
+    except Exception:
+        pass
+print(f'Using ESP32 at {IP}')
+
 # Thermal images in the project root
 # 190001-190004 are human-present frames, test_no_human is background
 images = [
