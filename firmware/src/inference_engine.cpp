@@ -2,8 +2,9 @@
 //  NeuralEdge ESP32 — inference_engine.cpp
 //  Backend-agnostic inference facade.
 //
-//  Routes inference to one of two backends selected at runtime:
-//    • FPGA   — Basys3 MLP accelerator over UART2 (default)
+//  Routes inference to the backend selected at runtime:
+//    • FPGA   — Basys3 MLP accelerator over UART2 (legacy descriptor path)
+//    • FPGA offload — runtime soft-NPU transport over UART2 + SPI
 //    • TFLite — TensorFlow Lite Micro (when ESP32_ENABLE_TFLITE)
 //
 //  The HTTP layer only ever calls the facade functions declared in
@@ -15,6 +16,8 @@
 #include "inference_engine.h"
 #include "config.h"
 #include "fpga_accel.h"
+#include "fpga_offload.h"
+#include "tflite_graph.h"
 #include "model_descriptor.h"
 
 #include <Arduino.h>
@@ -226,11 +229,179 @@ namespace tflite_backend {
 #endif // ESP32_ENABLE_TFLITE
 
 // ============================================================
+//  FPGA offload backend (runtime TFLite graph → FPGA NPU)
+// ============================================================
+namespace fpga_offload_backend {
+    static TfgGraph s_graph{};
+    static bool     s_loaded = false;
+    static char     s_info[256] = "No model loaded";
+
+    void init() {
+        fpga_offload_init();
+    }
+
+    bool load(const char* path) {
+        if (s_loaded) {
+            tflite_graph_free(&s_graph);
+            s_loaded = false;
+        }
+        snprintf(s_info, sizeof(s_info), "No model loaded");
+        if (!fpga_offload_ready()) {
+            Serial.println("[FPGA-OFL] FPGA link not ready");
+            return false;
+        }
+
+        // Bring FPGA to IDLE: try RESET up to 3 times, confirm with PING
+        {
+            bool fpga_ready = false;
+            for (int attempt = 0; attempt < 3 && !fpga_ready; attempt++) {
+                fpga_offload_flush_rx();
+                FpgaNpuCommand reset_cmd{};
+                reset_cmd.op = FPGA_OP_RESET;
+                fpga_offload_send_command(reset_cmd, 300); // best-effort
+                fpga_offload_flush_rx();
+
+                // Confirm with PING
+                FpgaNpuCommand ping_cmd{};
+                ping_cmd.op = FPGA_OP_PING;
+                if (fpga_offload_send_command(ping_cmd, 300)) {
+                    // PING returns ACK+DONE — drain the DONE byte
+                    uint8_t done = 0;
+                    fpga_offload_read_output(&done, 0, 100); // consume DONE
+                    fpga_ready = true;
+                }
+                if (!fpga_ready) delay(50);
+            }
+            if (fpga_ready) {
+                Serial.println("[FPGA-OFL] FPGA reset OK");
+            } else {
+                Serial.println("[FPGA-OFL] FPGA reset failed — FPGA may need reprogramming");
+                // Continue anyway; the graph load is non-destructive
+            }
+            fpga_offload_flush_rx();
+        }
+
+        if (!tflite_graph_load(path, &s_graph)) {
+            Serial.println("[FPGA-OFL] Graph parse failed");
+            return false;
+        }
+
+        s_loaded = true;
+        snprintf(s_info, sizeof(s_info),
+                 "NPU offload | ops=%d | tensors=%d | io=%d/%d",
+                 s_graph.num_ops, s_graph.num_tensors,
+                 s_graph.num_inputs, s_graph.num_outputs);
+        Serial.printf("[FPGA-OFL] Loaded: %s\n", s_info);
+        return true;
+    }
+
+    InferenceResult run(const uint8_t* input_data, size_t input_len) {
+        InferenceResult res{};
+        if (!s_loaded) {
+            snprintf(res.error_msg, sizeof(res.error_msg), "No NPU model loaded");
+            return res;
+        }
+
+        // Verify FPGA is in IDLE before inference — recover if needed
+        {
+            auto do_ping = [&]() -> bool {
+                fpga_offload_flush_rx();
+                FpgaNpuCommand ping{};
+                ping.op = FPGA_OP_PING;
+                return fpga_offload_send_command(ping, 400);
+            };
+
+            if (!do_ping()) {
+                FpgaNpuCommand rst{};
+                rst.op = FPGA_OP_RESET;
+                fpga_offload_flush_rx();
+                fpga_offload_send_command(rst, 400);
+                fpga_offload_flush_rx();
+                delay(10);
+                if (!do_ping()) {
+                    snprintf(res.error_msg, sizeof(res.error_msg),
+                             "FPGA not responding — reprogram bitstream");
+                    return res;
+                }
+            }
+        }
+
+        // input_data can be either:
+        // 1. float32 (4 bytes per value) — from JSON-based POST /infer
+        // 2. uint8 (1 byte per value) — from raw binary POST, must normalize to [0,1]
+        // We detect based on the input tensor's shape
+        
+        size_t expected_elems = 1;
+        for (int d = 0; d < s_graph.tensors[s_graph.inputs[0]].ndim; d++) {
+            expected_elems *= s_graph.tensors[s_graph.inputs[0]].shape[d];
+        }
+        
+        float f32_buf[1024]; // temporary buffer for normalized float inputs
+        const float* in_f32 = nullptr;
+        size_t in_count = 0;
+        
+        if (input_len == expected_elems * sizeof(float)) {
+            // Already float32
+            in_f32 = (const float*)input_data;
+            in_count = input_len / sizeof(float);
+        } else if (input_len == expected_elems) {
+            // uint8 data — normalize to [0,1]
+            in_count = input_len;
+            if (in_count > 1024) {
+                snprintf(res.error_msg, sizeof(res.error_msg), 
+                         "Input too large: %u > 1024", (unsigned)in_count);
+                return res;
+            }
+            for (size_t i = 0; i < in_count; i++) {
+                f32_buf[i] = (float)input_data[i] / 255.0f;
+            }
+            in_f32 = f32_buf;
+        } else {
+            snprintf(res.error_msg, sizeof(res.error_msg),
+                     "Input size mismatch: got %u bytes, expected %u elems (float) or %u bytes (uint8)",
+                     (unsigned)input_len, (unsigned)expected_elems,
+                     (unsigned)expected_elems);
+            return res;
+        }
+
+        uint32_t t0 = micros();
+        int cls = tflite_graph_run(&s_graph, in_f32, in_count,
+                                   res.error_msg, sizeof(res.error_msg));
+        res.latency_us = micros() - t0;
+
+        if (cls < 0) {
+            res.ok = false;
+            return res;
+        }
+        res.ok        = true;
+        res.class_id  = cls;
+        res.confidence = 0.0f; // FPGA path doesn't return probabilities
+        // Map class to label if graph has label info, else use numeric string
+        if (cls == 0)      snprintf(res.label, sizeof(res.label), "no_human");
+        else if (cls == 1) snprintf(res.label, sizeof(res.label), "human");
+        else               snprintf(res.label, sizeof(res.label), "%d", cls);
+        return res;
+    }
+
+    bool ready() { return s_loaded && fpga_offload_ready(); }
+    const char* info() { return s_info; }
+
+    void reset() {
+        if (s_loaded) {
+            tflite_graph_free(&s_graph);
+            s_loaded = false;
+        }
+        snprintf(s_info, sizeof(s_info), "No model loaded");
+    }
+} // namespace fpga_offload_backend
+
+// ============================================================
 //  FPGA backend
 // ============================================================
 namespace fpga_backend {
     void init() {
         fpga_accel_init();
+        fpga_offload_init();
     }
 
     bool load_descriptor() {
@@ -323,19 +494,48 @@ namespace fpga_backend {
 //  Facade — called by http_server.cpp and main.cpp
 // ============================================================
 void inference_engine_init() {
-    // FPGA backend is always available.
     fpga_backend::init();
+    fpga_offload_backend::init();
 #ifdef ESP32_ENABLE_TFLITE
     tflite_backend::init();
 #endif
 }
 
-// ---- TFLite load ----
+// ---- TFLite / NPU offload load ----
 bool inference_engine_load(const char* path) {
+    // Free all existing backends first to maximise available heap
+    fpga_backend::reset();
+    fpga_offload_backend::reset();
+#ifdef ESP32_ENABLE_TFLITE
+    tflite_backend::reset();
+#endif
+    s_active = BACKEND_NONE;
+
+    // Remove stale FPGA descriptor so legacy backend doesn't restore on reboot
+    if (LittleFS.exists(DESCRIPTOR_PATH)) {
+        LittleFS.remove(DESCRIPTOR_PATH);
+        Serial.println("[INF] Removed stale FPGA descriptor");
+    }
+
+    // If FPGA link is up, prefer the NPU offload backend
+    if (fpga_offload_ready()) {
+        if (fpga_offload_backend::load(path)) {
+            fpga_backend::reset();
+#ifdef ESP32_ENABLE_TFLITE
+            tflite_backend::reset();
+#endif
+            s_active = BACKEND_FPGA_OFFLOAD;
+            strncpy(s_model_info, fpga_offload_backend::info(),
+                    sizeof(s_model_info) - 1);
+            return true;
+        }
+        Serial.println("[INF] NPU offload load failed, trying TFLite fallback");
+    }
+
 #ifdef ESP32_ENABLE_TFLITE
     if (tflite_backend::load(path)) {
-        // Switch active backend to TFLite; drop any FPGA descriptor.
         fpga_backend::reset();
+        fpga_offload_backend::reset();
         s_active = BACKEND_TFLITE;
         strncpy(s_model_info, tflite_backend::info(), sizeof(s_model_info) - 1);
         return true;
@@ -343,7 +543,7 @@ bool inference_engine_load(const char* path) {
     return false;
 #else
     (void)path;
-    Serial.println("[INF] TFLite backend not compiled in (ESP32_ENABLE_TFLITE undefined)");
+    Serial.println("[INF] TFLite backend not compiled in");
     return false;
 #endif
 }
@@ -377,9 +577,10 @@ bool inference_engine_save_descriptor(const char* json, size_t len) {
 InferenceResult inference_engine_run(const uint8_t* input_data,
                                       size_t         input_len) {
     switch (s_active) {
-        case BACKEND_FPGA:   return fpga_backend::run(input_data, input_len);
+        case BACKEND_FPGA:          return fpga_backend::run(input_data, input_len);
+        case BACKEND_FPGA_OFFLOAD:  return fpga_offload_backend::run(input_data, input_len);
 #ifdef ESP32_ENABLE_TFLITE
-        case BACKEND_TFLITE: return tflite_backend::run(input_data, input_len);
+        case BACKEND_TFLITE:        return tflite_backend::run(input_data, input_len);
 #endif
         default: {
             InferenceResult res{};
@@ -391,9 +592,10 @@ InferenceResult inference_engine_run(const uint8_t* input_data,
 
 bool inference_engine_ready() {
     switch (s_active) {
-        case BACKEND_FPGA:   return fpga_backend::ready();
+        case BACKEND_FPGA:          return fpga_backend::ready();
+        case BACKEND_FPGA_OFFLOAD:  return fpga_offload_backend::ready();
 #ifdef ESP32_ENABLE_TFLITE
-        case BACKEND_TFLITE: return tflite_backend::ready();
+        case BACKEND_TFLITE:        return tflite_backend::ready();
 #endif
         default: return false;
     }
@@ -403,18 +605,22 @@ InferenceBackendId inference_engine_active_backend() { return s_active; }
 
 const char* inference_engine_backend_name() {
     switch (s_active) {
-        case BACKEND_FPGA:   return "fpga";
-        case BACKEND_TFLITE: return "tflite";
-        default:             return "none";
+        case BACKEND_FPGA:          return "fpga";
+        case BACKEND_FPGA_OFFLOAD:  return "fpga_offload";
+        case BACKEND_TFLITE:        return "tflite";
+        default:                    return "none";
     }
 }
 
 const char* inference_engine_model_info() { return s_model_info; }
 
-bool inference_engine_fpga_link_ready() { return fpga_accel_ready(); }
+bool inference_engine_fpga_link_ready() {
+    return fpga_accel_ready() || fpga_offload_ready();
+}
 
 void inference_engine_reset() {
     fpga_backend::reset();
+    fpga_offload_backend::reset();
 #ifdef ESP32_ENABLE_TFLITE
     tflite_backend::reset();
 #endif

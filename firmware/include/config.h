@@ -17,7 +17,7 @@
 // --- Wi-Fi credentials ---
 #define WIFI_SSID       "JustWhyy-Fi"
 #define WIFI_PASSWORD   "3.1415926"
-#define WIFI_TIMEOUT_MS 10000
+#define WIFI_TIMEOUT_MS 30000
 
 // Fallback AP (when no STA connection)
 #define AP_SSID         "NeuralEdge"
@@ -51,28 +51,37 @@
 // #define ESP32_ENABLE_TFLITE
 
 // ============================================================
-//  FPGA accelerator link (Basys3 over UART)
+//  FPGA accelerator link (Basys3 runtime soft-NPU)
 // ============================================================
-// The FPGA runs a fixed-topology MLP baked into its bitstream.
-// The ESP32 streams raw uint8 input bytes to the FPGA and reads
-// back a single uint8 class index. See docs/FPGA_INTEGRATION.md.
+// UART carries command packets, activations, ACK/DONE, and output bytes.
+// SPI carries weights/biases into FPGA BRAM after each accepted command.
 //
 // IMPORTANT: on ESP32-WROVER (PSRAM) boards, GPIO 16/17 are
 // wired to the PSRAM and CANNOT be used for UART2. We use
 // GPIO 25/26 which are safe on all ESP32 variants.
 #define FPGA_UART_NUM      UART_NUM_2
-#define FPGA_UART_TX_PIN   25      // ESP32 TX → FPGA RX
-#define FPGA_UART_RX_PIN   26      // ESP32 RX ← FPGA TX
-#define FPGA_UART_BAUD     115200
-#define FPGA_UART_BUF_SIZE 1024
+#define FPGA_UART_TX_PIN   25      // ESP32 TX -> FPGA RX
+#define FPGA_UART_RX_PIN   26      // ESP32 RX <- FPGA TX
+#define FPGA_UART_BAUD     2000000
+// Baud rate for the runtime NPU path (top_npu.v). Change FPGA_UART_BAUD
+// to this value after re-flashing the Basys3 with top_npu bitstream.
+#define FPGA_NPU_UART_BAUD 2000000
+#define FPGA_UART_BUF_SIZE 4096
+
+#define FPGA_SPI_HOST      HSPI_HOST
+#define FPGA_SPI_SCK_PIN   14      // ESP32 SCK  -> FPGA JA3
+#define FPGA_SPI_MOSI_PIN  13      // ESP32 MOSI -> FPGA JA4
+#define FPGA_SPI_MISO_PIN  12      // ESP32 MISO <- FPGA JA7
+#define FPGA_SPI_CS_PIN    15      // ESP32 CS_n -> FPGA JA8
+#define FPGA_SPI_CLOCK_HZ  8000000
+#define FPGA_SPI_MAX_TRANSFER_BYTES 4096
 
 // Maximum input bytes the FPGA backend will accept in one shot.
 // Thermal model = 1024 B (32×32), MNIST = 784 B (28×28).
 #define FPGA_INPUT_MAX_BYTES 1024
 
-// How long (ms) to wait for the FPGA to return a class byte.
-// At 115200 baud, 1024 B input takes ~89 ms to transfer; the
-// FPGA computes in <1 ms, so 500 ms is a generous timeout.
+// How long (ms) to wait for the legacy FPGA path to return a class byte.
+// The runtime soft-NPU path uses per-phase timeouts in fpga_offload.cpp.
 #define FPGA_RESPONSE_TIMEOUT_MS 500
 
 // Handshake: on init, the ESP32 sends this byte and expects the

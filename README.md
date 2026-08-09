@@ -2,6 +2,11 @@
 
 A low-cost, low-power FPGA-based neural network inference accelerator targeting real-time AI on embedded systems. Built on the Digilent Basys3 (Xilinx Artix-7 XC7A35T), NeuralEdge offloads MLP inference from the host CPU, running under **500 mW** at a bill-of-materials low cost.
 
+The repo now contains two FPGA paths:
+
+- **Legacy baked-weight MLP** — `rtl/top_basys3.v` + `rtl/mlp_accel.v`, UART-only, weights compiled into the bitstream.
+- **Runtime soft-NPU** — `rtl/top_npu.v`, UART commands/activations plus SPI runtime weight loading, described in `docs/FPGA_PROTOCOL.md` and `docs/FPGA_INTEGRATION.md`.
+
 The accelerator is demonstrated with two applications:
 - **MNIST digit recognition** — 784-input, 94% accuracy, ~0.1 ms inference
 - **Thermal human detection** — 32×32 infrared patches from the LLVIP dataset, 78.8% accuracy
@@ -54,7 +59,10 @@ Host PC / MCU
 NeuralEdge/
 ├── rtl/
 │   ├── mlp_accel.v          # MLP accelerator core (FSM + MAC + BRAMs)
-│   ├── top_basys3.v         # Basys3 top-level (UART + pixel buffer)
+│   ├── top_basys3.v         # Legacy Basys3 top-level (UART + pixel buffer)
+│   ├── top_npu.v            # Runtime NPU top-level (UART + SPI)
+│   ├── npu/                 # Command parser, sequencer, GEMM/DWCONV/pool/requant
+│   ├── spi/                 # SPI slave for runtime weight loading
 │   ├── uart/
 │   │   ├── uart_rx.v        # UART receiver
 │   │   └── uart_tx.v        # UART transmitter
@@ -78,7 +86,11 @@ NeuralEdge/
 │   └── thermal_detect.py   # Thermal human detection (live/batch/image)
 ├── syn/
 │   ├── basys3.xdc           # Vivado constraints
+│   ├── basys3_npu.xdc       # Runtime NPU constraints with SPI pins
 │   └── build_basys3.tcl     # Batch build script
+├── docs/
+│   ├── FPGA_PROTOCOL.md     # Runtime NPU byte-level protocol
+│   └── FPGA_INTEGRATION.md  # Runtime NPU bring-up guide
 └── README.md
 ```
 
@@ -105,6 +117,8 @@ vivado -mode batch -source syn/build_basys3.tcl
 ```
 
 Bitstream is output to `build/top_basys3.bit`.
+
+For the runtime soft-NPU bitstream, set Vivado's top module to `top_npu` and use `syn/basys3_npu.xdc`; see `docs/FPGA_INTEGRATION.md`.
 
 ### 3. Program the Basys3
 
@@ -180,6 +194,13 @@ The accelerator implements a 3-layer fully connected MLP entirely in RTL:
 - **UART interface** — host sends raw pixel bytes, FPGA responds with 1-byte class index
 
 The same RTL core is retargetable to any MLP by changing layer size parameters and hex files — demonstrated by switching between MNIST (784-in, 10-class) and thermal detection (1024-in, 2-class).
+
+The newer runtime soft-NPU path keeps the FPGA bitstream fixed and loads int8 layer weights over SPI at inference time. Host export uses full-int8 TFLite:
+
+```bash
+python "host (1).py" export --model cnn --quantize
+python "host (1).py" verify --ip <ESP32_IP> --model-path model_cnn_int8.tflite --input-file input_values.txt
+```
 
 ---
 

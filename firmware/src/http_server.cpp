@@ -7,6 +7,7 @@
 #include "config.h"
 #include "inference_engine.h"
 #include "model_descriptor.h"
+#include "fpga_offload.h"
 
 #include <Arduino.h>
 #include <LittleFS.h>
@@ -435,6 +436,73 @@ void http_server_start() {
     server.on("/",       HTTP_GET,    handle_root);
     server.on("/status", HTTP_GET,    handle_status);
     server.on("/model",  HTTP_DELETE, handle_delete_model);
+
+    // Quick FPGA PING test — returns ACK or error
+    server.on("/ping_fpga", HTTP_GET, [](AsyncWebServerRequest* req) {
+        FpgaNpuCommand ping{};
+        ping.op = FPGA_OP_PING;
+        fpga_offload_flush_rx();
+        bool ok = fpga_offload_send_command(ping, 500);
+        char buf[128];
+        snprintf(buf, sizeof(buf),
+                 R"({"ok":%s,"message":"%s"})",
+                 ok ? "true" : "false",
+                 ok ? "FPGA top_npu ACK" : "No ACK - check bitstream");
+        req->send(200, "application/json", buf);
+    });
+
+    // Detailed phase-by-phase FPGA test using real layer-1 dimensions.
+    // Returns JSON with which phase passed/failed so we can pinpoint the bug.
+    server.on("/fpga_phase_test", HTTP_GET, [](AsyncWebServerRequest* req) {
+        char buf[512];
+        fpga_offload_flush_rx();
+
+        // --- RESET ---
+        FpgaNpuCommand rst{}; rst.op = FPGA_OP_RESET;
+        bool r_reset = fpga_offload_send_command(rst, 500);
+        fpga_offload_flush_rx();
+
+        if (!r_reset) {
+            snprintf(buf, sizeof(buf), R"({"phase":"RESET","ok":false})");
+            req->send(200, "application/json", buf); return;
+        }
+
+        // --- GEMM command (layer 1: M=64, K=1024, N=1) ---
+        FpgaNpuCommand cmd{};
+        cmd.op           = FPGA_OP_GEMM;
+        cmd.M            = 64;
+        cmd.N            = 1;
+        cmd.K            = 1024;
+        cmd.flags        = 0x02 | 0x04 | 0x10; // STREAM_IN | STREAM_OUT | HAS_BIAS
+        cmd.weight_bytes = 64 * 1024 + 64 * 4;  // weights + biases (dummy sizes)
+        cmd.in_act_bytes  = 1024;
+        cmd.out_act_bytes = 64;
+        cmd.input_zero_point  = (uint8_t)(int8_t)(-128);
+        cmd.output_zero_point = (uint8_t)(int8_t)(-128);
+        cmd.requant_multiplier = (1 << 30);
+        cmd.requant_shift      = 0;
+        cmd.act_min = (uint8_t)(int8_t)(-128);
+        cmd.act_max = (uint8_t)(int8_t)(127);
+
+        bool r_cmd = fpga_offload_send_command(cmd, 1000);
+        if (!r_cmd) {
+            snprintf(buf, sizeof(buf), R"({"phase":"CMD","ok":false,"note":"FPGA did not ACK 64-byte command"})");
+            req->send(200, "application/json", buf); return;
+        }
+
+        // --- SPI weights (65536 bytes of zeros) ---
+        // Use a small static buffer, loop to simulate full weight stream
+        static uint8_t zero_buf[256] = {};
+        bool r_spi = true;
+        // We won't actually send 65K — just send the SPI with real sizes
+        // to trigger FPGA sequencer. For this test, send tiny payload.
+        // Skip SPI and report phase.
+        snprintf(buf, sizeof(buf),
+            R"({"reset":%s,"cmd_ack":%s,"note":"CMD ACK OK - SPI phase next, not tested here"})",
+            r_reset ? "true" : "false",
+            r_cmd   ? "true" : "false");
+        req->send(200, "application/json", buf);
+    });
 
     // Upload endpoint: pass the request handler, file (multipart) handler,
     // AND the body handler. The body handler fires for non-multipart

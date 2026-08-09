@@ -13,6 +13,7 @@ module uart_tx #(
 );
     localparam CLKS_PER_BIT = CLK_HZ / BAUD;
     localparam CTR_W        = $clog2(CLKS_PER_BIT + 1);
+    localparam [CTR_W-1:0] CLKS_PER_BIT_C = CLKS_PER_BIT[CTR_W-1:0];
 
     localparam S_IDLE=0, S_START=1, S_DATA=2, S_STOP=3;
     reg [1:0]       state;
@@ -26,15 +27,15 @@ module uart_tx #(
             S_IDLE: begin tx_pin<=1; tx_busy<=0;
                 if (tx_start) begin shift<=tx_data; ctr<=1;
                     tx_busy<=1; tx_pin<=0; state<=S_START; end end
-            S_START: if (ctr==CLKS_PER_BIT) begin
+            S_START: if (ctr==CLKS_PER_BIT_C) begin
                         ctr<=1; bit_idx<=0; tx_pin<=shift[0]; state<=S_DATA;
                      end else ctr<=ctr+1;
-            S_DATA:  if (ctr==CLKS_PER_BIT) begin
+            S_DATA:  if (ctr==CLKS_PER_BIT_C) begin
                         ctr<=1;
                         if (bit_idx==7) begin tx_pin<=1; state<=S_STOP; end
                         else begin bit_idx<=bit_idx+1; tx_pin<=shift[bit_idx+1]; end
                      end else ctr<=ctr+1;
-            S_STOP:  if (ctr==CLKS_PER_BIT) begin
+            S_STOP:  if (ctr==CLKS_PER_BIT_C) begin
                         tx_busy<=0; ctr<=0; state<=S_IDLE;
                      end else ctr<=ctr+1;
         endcase

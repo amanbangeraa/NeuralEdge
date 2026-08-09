@@ -13,6 +13,8 @@ module uart_rx #(
     localparam CLKS_PER_BIT = CLK_HZ / BAUD;
     localparam HALF_BIT     = CLKS_PER_BIT / 2;
     localparam CTR_W        = $clog2(CLKS_PER_BIT + 1);
+    localparam [CTR_W-1:0] CLKS_PER_BIT_C = CLKS_PER_BIT[CTR_W-1:0];
+    localparam [CTR_W-1:0] HALF_BIT_C     = HALF_BIT[CTR_W-1:0];
 
     reg rx_meta, rx_sync;
     always @(posedge clk) begin rx_meta <= rx_pin; rx_sync <= rx_meta; end
@@ -28,16 +30,16 @@ module uart_rx #(
         if (rst) begin state <= S_IDLE; ctr <= 0; end
         else case (state)
             S_IDLE:  if (!rx_sync) begin ctr <= 1; state <= S_START; end
-            S_START: if (ctr == HALF_BIT) begin
+            S_START: if (ctr == HALF_BIT_C) begin
                         if (!rx_sync) begin ctr<=1; bit_idx<=0; state<=S_DATA; end
                         else state <= S_IDLE;
                      end else ctr <= ctr+1;
-            S_DATA:  if (ctr == CLKS_PER_BIT) begin
+            S_DATA:  if (ctr == CLKS_PER_BIT_C) begin
                         ctr <= 1; shift[bit_idx] <= rx_sync;
                         if (bit_idx==7) begin bit_idx<=0; state<=S_STOP; end
                         else bit_idx <= bit_idx+1;
                      end else ctr <= ctr+1;
-            S_STOP:  if (ctr == CLKS_PER_BIT) begin
+            S_STOP:  if (ctr == CLKS_PER_BIT_C) begin
                         if (rx_sync) begin rx_data<=shift; rx_valid<=1; end
                         state<=S_IDLE; ctr<=0;
                      end else ctr <= ctr+1;
