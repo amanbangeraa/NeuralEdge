@@ -57,6 +57,15 @@ export const devicesApi = {
   connect: (port: string, baudRate?: number) =>
     http.post('/devices/connect', { port, baudRate }).then(r => r.data.data),
 
+  connectNetwork: (host: string) =>
+    http.post('/devices/network/connect', { host }).then(r => r.data.data),
+
+  getNetworkStatus: (host: string) =>
+    http.get('/devices/network/status', { params: { host } }).then(r => r.data.data),
+
+  uploadModelToNetwork: (host: string, modelPath: string) =>
+    http.post('/devices/network/upload-model', { host, modelPath }, { timeout: 60000 }).then(r => r.data.data),
+
   disconnect: () =>
     http.post('/devices/disconnect').then(r => r.data),
 
@@ -110,6 +119,9 @@ export const buildApi = {
 
   build: (projectId: string, mode?: string) =>
     http.post('/build', { projectId, mode }).then(r => r.data.data),
+
+  flash: (projectId: string) =>
+    http.post('/build/flash', { projectId }).then(r => r.data.data),
 
   deploy: (projectId: string) =>
     http.post('/build/deploy', { projectId }).then(r => r.data.data),

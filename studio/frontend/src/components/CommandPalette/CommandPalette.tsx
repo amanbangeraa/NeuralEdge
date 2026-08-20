@@ -118,7 +118,7 @@ export function CommandPalette() {
       action: async () => {
         close();
         if (!activeProject) return addToast('No project open', 'warning');
-        try { await buildApi.build(activeProject.id, 'firmware'); } catch (e: any) { addToast(e.message, 'error'); }
+        try { await buildApi.flash(activeProject.id); } catch (e: any) { addToast(e.message, 'error'); }
       },
     },
     {

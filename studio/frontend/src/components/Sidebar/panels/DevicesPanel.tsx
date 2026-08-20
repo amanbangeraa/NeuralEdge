@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Cpu, RefreshCw, Power, Activity, Wifi, Thermometer, Zap } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useStore } from '../../../store/useStore';
@@ -10,6 +10,27 @@ export function DevicesPanel() {
   const { mcu, accelerator, availablePorts, setAvailablePorts, addToast, setMCU, setAccelerator } = useStore();
   const [scanning, setScanning] = useState(false);
   const [selectedPort, setSelectedPort] = useState('');
+  const [espHost, setEspHost] = useState(mcu?.wifiIp || '10.26.250.44');
+  const [networkBusy, setNetworkBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    devicesApi.getPorts().then(ports => {
+      if (cancelled) return;
+      setAvailablePorts(ports);
+      if (!selectedPort && ports.length > 0) {
+        const espPort = ports.find((port: any) =>
+          /silicon labs|cp210|esp32|usb.*uart/i.test(
+            `${port.manufacturer || ''} ${port.friendlyName || ''}`
+          )
+        );
+        setSelectedPort((espPort || ports[0]).path);
+      }
+    }).catch(() => {});
+
+    return () => { cancelled = true; };
+  }, [selectedPort, setAvailablePorts]);
 
   const handleScan = async () => {
     setScanning(true);
@@ -26,9 +47,39 @@ export function DevicesPanel() {
   const handleConnect = async () => {
     if (!selectedPort) return addToast('Select a port first', 'warning');
     try {
-      await devicesApi.connect(selectedPort);
+      const data = await devicesApi.connect(selectedPort);
+      if (data.mcu) setMCU(data.mcu);
+      if (data.accelerator) setAccelerator(data.accelerator);
+      addToast(`Connected to ${selectedPort}`, 'success');
+    } catch (err: any) {
+      await handleScan();
+      addToast(err.message, 'error');
+    }
+  };
+
+  const handleNetworkConnect = async () => {
+    setNetworkBusy(true);
+    try {
+      const data = await devicesApi.connectNetwork(espHost);
+      if (data.mcu) setMCU(data.mcu);
+      if (data.accelerator) setAccelerator(data.accelerator);
+      addToast('ESP32 network device connected', 'success');
     } catch (err: any) {
       addToast(err.message, 'error');
+    } finally {
+      setNetworkBusy(false);
+    }
+  };
+
+  const handleNetworkStatus = async () => {
+    setNetworkBusy(true);
+    try {
+      const status = await devicesApi.getNetworkStatus(espHost);
+      addToast(`ESP32 ready: ${status.active_backend || 'runtime'} / heap ${status.free_heap || 'unknown'}`, 'success');
+    } catch (err: any) {
+      addToast(err.message, 'error');
+    } finally {
+      setNetworkBusy(false);
     }
   };
 
@@ -139,6 +190,27 @@ export function DevicesPanel() {
               </div>
             </div>
           )}
+        </div>
+
+        <div className="ne-card space-y-2">
+          <div className="flex items-center gap-2">
+            <Wifi size={14} className={mcu?.wifiConnected ? 'text-success' : 'text-text-muted'} />
+            <span className="text-sm font-medium text-text-primary">ESP32 WiFi</span>
+          </div>
+          <input
+            value={espHost}
+            onChange={e => setEspHost(e.target.value)}
+            className="ne-input w-full text-xs py-1"
+            placeholder="10.26.250.44"
+          />
+          <div className="flex gap-1.5">
+            <button onClick={handleNetworkConnect} disabled={networkBusy} className="ne-btn-primary text-xs flex-1">
+              {networkBusy ? 'Working...' : 'Connect IP'}
+            </button>
+            <button onClick={handleNetworkStatus} disabled={networkBusy} className="ne-btn-ghost text-xs flex-1">
+              Status
+            </button>
+          </div>
         </div>
 
         {/* Accelerator Card */}

@@ -114,6 +114,43 @@ export class BuildService extends EventEmitter {
     }
   }
 
+  async flash(project: Project): Promise<BuildState> {
+    if (this.state.status === 'building') {
+      throw new Error('Build/deploy already in progress');
+    }
+
+    this.state = {
+      status: 'building',
+      startedAt: new Date().toISOString(),
+      completedAt: null,
+      steps: this.createFlashSteps(),
+      firmwareChanged: true,
+      modelChanged: false,
+      totalDurationMs: null,
+    };
+
+    this.emit('build:started', this.state);
+
+    try {
+      await this.runStep('firmware', () => this.buildFirmware(project));
+      await this.runStep('flash', () => this.flashFirmware(project));
+
+      this.state.status = 'success';
+      this.state.completedAt = new Date().toISOString();
+      this.state.totalDurationMs =
+        new Date(this.state.completedAt).getTime() -
+        new Date(this.state.startedAt!).getTime();
+
+      this.emit('build:complete', this.state);
+      return this.state;
+    } catch (err: any) {
+      this.state.status = 'error';
+      this.state.completedAt = new Date().toISOString();
+      this.emit('build:error', { state: this.state, error: err.message });
+      throw err;
+    }
+  }
+
   // ─── Step Runners ─────────────────────────────────────────────────────────
 
   private async runStep(stepId: string, fn: () => Promise<void>): Promise<void> {
@@ -376,6 +413,13 @@ export class BuildService extends EventEmitter {
       log: [],
       error: null,
     }));
+  }
+
+  private createFlashSteps(): BuildStep[] {
+    return [
+      { id: 'firmware', label: 'Firmware', status: 'pending', startedAt: null, completedAt: null, log: [], error: null },
+      { id: 'flash', label: 'Flash', status: 'pending', startedAt: null, completedAt: null, log: [], error: null },
+    ];
   }
 
   private delay(ms: number): Promise<void> {

@@ -10,6 +10,7 @@ import { EventEmitter } from 'events';
 import { v4 as uuidv4 } from 'uuid';
 import path from 'path';
 import fs from 'fs-extra';
+import { spawn } from 'child_process';
 import { ProjectService } from './ProjectService';
 
 interface TerminalSession {
@@ -248,7 +249,12 @@ export class TerminalService extends EventEmitter {
         await this.touchFile(session, args[0]);
         break;
       case 'mkdir':
-        await this.makeDirectory(session, args[0]);
+        await this.makeDirectories(session, args);
+        break;
+      case 'python':
+      case 'python3':
+      case 'py':
+        await this.runPythonCommand(session, args);
         break;
       case 'rm':
       case 'del':
@@ -265,6 +271,12 @@ export class TerminalService extends EventEmitter {
         break;
       case 'echo':
         this.write(session, `${args.join(' ')}\r\n`);
+        break;
+      case 'ne':
+        await this.runNeuralEdgeCommand(session, args);
+        break;
+      case 'setup-face':
+        await this.setupFaceEnvironment(session);
         break;
       case 'clear':
       case 'cls':
@@ -288,16 +300,121 @@ export class TerminalService extends EventEmitter {
       '  cd [path]            Change project-relative folder',
       '  cat <file>           Print a text file',
       '  touch <file>         Create an empty file',
-      '  mkdir <folder>       Create a folder',
+      '  mkdir [-p] <folders>  Create one or more folders',
+      '  python -m venv <dir> Create a Python virtual environment',
       '  write <file> <text>  Replace a file with text',
       '  append <file> <text> Append text to a file',
       '  rm <path>            Delete a project file or empty folder',
       '  rmdir <folder>       Delete a project folder',
       '  echo <text>          Print text',
+      '  ne setup-face        Create the face-training Python environment',
+      '  ne python <script>   Run a project Python script in its .venv',
+      '  setup-face           Alias for ne setup-face',
       '  clear                Clear the terminal',
       '',
       'This terminal is sandboxed to the active NeuralEdge project and never opens a host OS shell.',
     ].join('\r\n') + '\r\n');
+  }
+
+  private async runNeuralEdgeCommand(session: InternalTerminalSession, args: string[]): Promise<void> {
+    if (args[0]?.toLowerCase() === 'setup-face') {
+      await this.setupFaceEnvironment(session);
+      return;
+    }
+    if (args[0]?.toLowerCase() === 'python') {
+      await this.runProjectPython(session, args.slice(1));
+      return;
+    }
+    throw new Error('Unknown NeuralEdge command. Try: ne setup-face');
+  }
+
+  private async runProjectPython(session: InternalTerminalSession, args: string[]): Promise<void> {
+    if (args.length === 0) throw new Error('Usage: ne python <script> [args]');
+    const project = this.getProject(session);
+    const script = this.resolveProjectPath(session, args[0]);
+    const stat = await fs.stat(script.absolutePath);
+    if (!stat.isFile()) throw new Error('Python script path must be a file');
+
+    const venvPython = process.platform === 'win32'
+      ? path.join(project.path, '.venv', 'Scripts', 'python.exe')
+      : path.join(project.path, '.venv', 'bin', 'python');
+    if (!await fs.pathExists(venvPython)) {
+      throw new Error('Python environment not found. Run: ne setup-face');
+    }
+
+    await this.runHostCommand(session, venvPython, [script.relativePath, ...args.slice(1)], project.path);
+  }
+
+  private async runPythonCommand(session: InternalTerminalSession, args: string[]): Promise<void> {
+    if (args[0] !== '-m' || args[1]?.toLowerCase() !== 'venv' || !args[2]) {
+      throw new Error('Only python -m venv <folder> is supported in the workspace terminal');
+    }
+
+    const { absolutePath, relativePath } = this.resolveProjectPath(session, args[2]);
+    const venvPython = process.platform === 'win32'
+      ? path.join(absolutePath, 'Scripts', 'python.exe')
+      : path.join(absolutePath, 'bin', 'python');
+
+    if (await fs.pathExists(venvPython)) {
+      await this.runHostCommand(session, venvPython, ['--version'], this.getProject(session).path);
+      this.write(session, `Virtual environment already exists: ${relativePath}\r\n`);
+      return;
+    }
+
+    const python = process.platform === 'win32' ? 'py' : 'python3';
+    const pythonArgs = process.platform === 'win32'
+      ? ['-3', '-m', 'venv', relativePath]
+      : ['-m', 'venv', relativePath];
+
+    await this.runHostCommand(session, python, pythonArgs, this.getProject(session).path);
+  }
+
+  private async setupFaceEnvironment(session: InternalTerminalSession): Promise<void> {
+    const project = this.getProject(session);
+    const python = process.platform === 'win32' ? 'py' : 'python3';
+    const pythonArgs = process.platform === 'win32' ? ['-3.9'] : [];
+    const venvPython = process.platform === 'win32'
+      ? path.join(project.path, '.venv', 'Scripts', 'python.exe')
+      : path.join(project.path, '.venv', 'bin', 'python');
+
+    this.write(session, '\x1b[36mSetting up face-recognition tools...\x1b[0m\r\n');
+    this.write(session, 'Using Python 3.9 when available (TensorFlow compatibility).\r\n');
+
+    if (!await fs.pathExists(venvPython)) {
+      await this.runHostCommand(session, python, [...pythonArgs, '-m', 'venv', '.venv'], project.path);
+    }
+
+    await this.runHostCommand(session, venvPython, ['-m', 'pip', 'install', '--upgrade', 'pip'], project.path);
+    await this.runHostCommand(
+      session,
+      venvPython,
+      ['-m', 'pip', 'install', 'tensorflow', 'numpy', 'pillow', 'scikit-learn', 'opencv-python'],
+      project.path,
+    );
+    this.write(session, '\x1b[32mFace-recognition environment ready.\x1b[0m\r\n');
+    this.write(session, 'Run your training script with .venv\\Scripts\\python.exe on Windows.\r\n');
+  }
+
+  private runHostCommand(
+    session: InternalTerminalSession,
+    command: string,
+    args: string[],
+    cwd: string,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.write(session, `\x1b[90m$ ${command} ${args.join(' ')}\x1b[0m\r\n`);
+      const child = spawn(command, args, { cwd, windowsHide: true });
+      const forward = (data: Buffer) => {
+        this.write(session, data.toString().replace(/\r?\n/g, '\r\n'));
+      };
+      child.stdout.on('data', forward);
+      child.stderr.on('data', forward);
+      child.once('error', error => reject(new Error(`Could not run ${command}: ${error.message}`)));
+      child.once('close', code => {
+        if (code === 0) resolve();
+        else reject(new Error(`${command} exited with code ${code ?? 'unknown'}`));
+      });
+    });
   }
 
   private getProject(session: InternalTerminalSession) {
@@ -385,11 +502,15 @@ export class TerminalService extends EventEmitter {
     this.emit('file:changed', { projectId: session.projectId, filePath: relativePath });
   }
 
-  private async makeDirectory(session: InternalTerminalSession, target?: string): Promise<void> {
-    if (!target) throw new Error('mkdir requires a folder path');
-    const { absolutePath, relativePath } = this.resolveProjectPath(session, target);
-    await fs.ensureDir(absolutePath);
-    this.emit('file:changed', { projectId: session.projectId, filePath: relativePath });
+  private async makeDirectories(session: InternalTerminalSession, args: string[]): Promise<void> {
+    const targets = args.filter(arg => arg !== '-p' && arg !== '--parents');
+    if (targets.length === 0) throw new Error('mkdir requires a folder path');
+
+    for (const target of targets) {
+      const { absolutePath, relativePath } = this.resolveProjectPath(session, target);
+      await fs.ensureDir(absolutePath);
+      this.emit('file:changed', { projectId: session.projectId, filePath: relativePath });
+    }
   }
 
   private async removePath(session: InternalTerminalSession, target?: string, directoryOnly = false): Promise<void> {

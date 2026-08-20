@@ -66,7 +66,7 @@ const wsManager = new WebSocketManager(
 app.use('/api/projects', createProjectRoutes(projectService));
 app.use('/api/devices', createDeviceRoutes(deviceService));
 app.use('/api/models', createModelRoutes(modelService));
-app.use('/api/build', createBuildRoutes(buildService, projectService));
+app.use('/api/build', createBuildRoutes(buildService, projectService, deviceService));
 app.use('/api/terminal', createTerminalRoutes(terminalService));
 
 // Health check

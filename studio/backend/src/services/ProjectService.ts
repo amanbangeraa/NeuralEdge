@@ -360,7 +360,7 @@ export class ProjectService extends EventEmitter {
     if (config.board.framework === 'arduino' || config.board.framework === 'esp-idf') {
       await fs.writeFile(
         path.join(projectPath, 'firmware', 'platformio.ini'),
-        `[env:${config.board.id}]\nplatform = espressif32\nboard = ${config.board.id}\nframework = ${config.board.framework}\nmonitor_speed = 115200\nlib_deps =\n    ArduinoJson@^7.0.0\n`,
+        `[platformio]\nsrc_dir = \${PROJECT_DIR}/../src\ninclude_dir = \${PROJECT_DIR}/../include\n\n[env:${config.board.id}]\nplatform = espressif32\nboard = ${config.board.id}\nframework = ${config.board.framework}\nmonitor_speed = 115200\nlib_deps =\n    ArduinoJson@^7.0.0\n`,
         'utf-8'
       );
     }

@@ -56,7 +56,7 @@ export function BuildToolbar() {
     if (!activeProject) return addToast('No project open', 'warning');
     setActiveBottomTab('deploy-logs');
     try {
-      await buildApi.build(activeProject.id, 'firmware');
+      await buildApi.flash(activeProject.id);
     } catch (err: any) {
       addToast(err.message, 'error');
     }

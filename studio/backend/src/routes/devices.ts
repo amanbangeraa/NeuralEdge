@@ -34,6 +34,15 @@ export function createDeviceRoutes(deviceService: DeviceService): Router {
     try {
       const { port, baudRate = 115200 } = req.body;
       if (!port) return res.status(400).json({ ok: false, error: 'Port is required' });
+
+      const ports = await deviceService.getAvailablePorts();
+      if (!ports.some(candidate => candidate.path === port)) {
+        return res.status(409).json({
+          ok: false,
+          error: `${port} is no longer available. Unplug and reconnect the ESP32, then scan ports again.`,
+        });
+      }
+
       const device = await deviceService.connect(port, baudRate);
       res.json({ ok: true, data: device });
     } catch (err: any) {
@@ -42,6 +51,40 @@ export function createDeviceRoutes(deviceService: DeviceService): Router {
   });
 
   // POST /api/devices/disconnect — disconnect
+  router.post('/network/connect', async (req: Request, res: Response) => {
+    try {
+      const { host } = req.body;
+      if (!host) return res.status(400).json({ ok: false, error: 'ESP32 IP address is required' });
+      const devices = await deviceService.connectNetworkDevice(host);
+      res.json({ ok: true, data: devices });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.get('/network/status', async (req: Request, res: Response) => {
+    try {
+      const host = String(req.query.host || '');
+      if (!host) return res.status(400).json({ ok: false, error: 'ESP32 IP address is required' });
+      const status = await deviceService.getEsp32Status(host);
+      res.json({ ok: true, data: status });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.post('/network/upload-model', async (req: Request, res: Response) => {
+    try {
+      const { host, modelPath } = req.body;
+      if (!host) return res.status(400).json({ ok: false, error: 'ESP32 IP address is required' });
+      if (!modelPath) return res.status(400).json({ ok: false, error: 'Model path is required' });
+      const result = await deviceService.uploadModelToEsp32(host, modelPath);
+      res.json({ ok: true, data: result });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   router.post('/disconnect', async (_req: Request, res: Response) => {
     try {
       await deviceService.disconnect();
