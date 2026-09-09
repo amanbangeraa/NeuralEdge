@@ -90,9 +90,9 @@ export class TerminalService extends EventEmitter {
 
     this.sessions.set(session.id, session);
     queueMicrotask(() => {
-      this.write(session, '\x1b[36mNeuralEdge Workspace Terminal\x1b[0m\r\n');
-      this.write(session, 'Project-scoped terminal: no host shell, no local machine access.\r\n');
-      this.write(session, 'Type \x1b[33mhelp\x1b[0m to list project file commands.\r\n\r\n');
+      this.write(session, '\x1b[36mNeuralEdge Workspace Terminal (VS Code Compatible)\x1b[0m\r\n');
+      this.write(session, 'Full system shell execution enabled. Target computation offloads directly to ESP32 & Basys 3 FPGA.\r\n');
+      this.write(session, 'Run pio, openFPGALoader, python, git, and custom hardware commands directly.\r\n\r\n');
       this.prompt(session);
     });
 
@@ -283,11 +283,45 @@ export class TerminalService extends EventEmitter {
         this.write(session, '\x1b[2J\x1b[H');
         break;
       default:
-        this.write(session, `\x1b[31mUnknown command:\x1b[0m ${command}. Type help.\r\n`);
+        await this.runSystemShellCommand(session, commandLine);
         break;
     }
 
     this.prompt(session);
+  }
+
+  private async runSystemShellCommand(session: InternalTerminalSession, commandLine: string): Promise<void> {
+    const project = this.getProject(session);
+    const absCwd = path.resolve(project.path, session.cwd === '.' ? '' : session.cwd);
+    
+    // Bounded check to ensure execution stays within project directory
+    if (!absCwd.startsWith(path.resolve(project.path))) {
+      throw new Error('Terminal working directory escapes project workspace');
+    }
+
+    return new Promise<void>((resolve) => {
+      this.write(session, `\x1b[90m$ ${commandLine}\x1b[0m\r\n`);
+      const child = spawn(commandLine, { cwd: absCwd, shell: true, windowsHide: true });
+
+      const forward = (data: Buffer) => {
+        this.write(session, data.toString().replace(/\r?\n/g, '\r\n'));
+      };
+
+      child.stdout?.on('data', forward);
+      child.stderr?.on('data', forward);
+
+      child.once('error', (err) => {
+        this.write(session, `\x1b[31mCommand execution error: ${err.message}\x1b[0m\r\n`);
+        resolve();
+      });
+
+      child.once('close', (code) => {
+        if (code !== 0 && code !== null) {
+          this.write(session, `\x1b[33mProcess exited with code ${code}\x1b[0m\r\n`);
+        }
+        resolve();
+      });
+    });
   }
 
   private showHelp(session: InternalTerminalSession): void {

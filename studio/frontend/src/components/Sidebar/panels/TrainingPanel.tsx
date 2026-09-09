@@ -1,9 +1,9 @@
-import { useState } from 'react';
-import { Play, Pause, Square, Download, GraduationCap } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Play, Pause, Square, Download } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useStore } from '../../../store/useStore';
 import {
-  LineChart, Line, ResponsiveContainer, CartesianGrid, YAxis, Tooltip, Legend
+  LineChart, Line, ResponsiveContainer, CartesianGrid, YAxis, Tooltip,
 } from 'recharts';
 
 interface EpochRecord {
@@ -14,78 +14,113 @@ interface EpochRecord {
   valAcc: number;
 }
 
-// Simulate training state in component for now
-function generateHistory(epochs: number): EpochRecord[] {
-  const records: EpochRecord[] = [];
-  let tl = 2.3, vl = 2.5, ta = 0.12, va = 0.10;
-  for (let i = 1; i <= epochs; i++) {
-    tl = Math.max(0.05, tl * (0.88 + Math.random() * 0.05));
-    vl = Math.max(0.08, vl * (0.90 + Math.random() * 0.05));
-    ta = Math.min(0.99, ta + (0.04 + Math.random() * 0.02));
-    va = Math.min(0.97, va + (0.035 + Math.random() * 0.02));
-    records.push({
-      epoch: i,
-      trainLoss: parseFloat(tl.toFixed(4)),
-      valLoss: parseFloat(vl.toFixed(4)),
-      trainAcc: parseFloat(ta.toFixed(4)),
-      valAcc: parseFloat(va.toFixed(4)),
-    });
-  }
-  return records;
-}
-
 export function TrainingPanel() {
   const { addToast, activeProject } = useStore();
-  const [status, setStatus] = useState<'idle' | 'running' | 'paused' | 'completed'>('idle');
+  const [status, setStatus]         = useState<'idle' | 'running' | 'paused' | 'completed' | 'error'>('idle');
   const [currentEpoch, setCurrentEpoch] = useState(0);
-  const [totalEpochs] = useState(20);
-  const [history, setHistory] = useState<EpochRecord[]>([]);
-  const [config, setConfig] = useState({
+  const [history, setHistory]       = useState<EpochRecord[]>([]);
+  const [errorMsg, setErrorMsg]     = useState<string | null>(null);
+  const [config, setConfig]         = useState({
     epochs: 20,
     batchSize: 32,
     lr: '0.001',
-    architecture: 'mlp',
+    architecture: 'mlp' as 'mlp' | 'cnn',
   });
-  const timerRef = { current: null as ReturnType<typeof setInterval> | null };
 
-  const handleStart = () => {
+  // Streaming training via backend → host.py train
+  const wsRef = useRef<WebSocket | null>(null);
+
+  // Clean up WebSocket on unmount
+  useEffect(() => {
+    return () => { wsRef.current?.close(); };
+  }, []);
+
+  const handleStart = async () => {
     if (!activeProject) return addToast('Open a project first', 'warning');
     setStatus('running');
     setCurrentEpoch(0);
     setHistory([]);
+    setErrorMsg(null);
 
-    // Simulate epoch progression
-    let epoch = 0;
-    const fullHistory = generateHistory(config.epochs);
-    timerRef.current = setInterval(() => {
-      epoch++;
-      setCurrentEpoch(epoch);
-      setHistory(fullHistory.slice(0, epoch));
-      if (epoch >= config.epochs) {
-        clearInterval(timerRef.current!);
-        setStatus('completed');
-        addToast('Training complete', 'success');
+    try {
+      // POST to backend: triggers host.py train and streams epochs via WebSocket
+      const res = await fetch('/api/build/train', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: activeProject.id,
+          model: config.architecture,
+          epochs: config.epochs,
+          batchSize: config.batchSize,
+          lr: parseFloat(config.lr),
+        }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        throw new Error(d.error ?? 'Training start failed');
       }
-    }, 400);
-  };
+    } catch (e: any) {
+      setStatus('error');
+      setErrorMsg(e.message);
+      addToast(e.message, 'error');
+      return;
+    }
 
-  const handleStop = () => {
-    if (timerRef.current) clearInterval(timerRef.current);
-    setStatus('idle');
-  };
+    // Connect to the WebSocket feed for real epoch data
+    const wsUrl = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws`;
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
 
-  const handlePause = () => {
-    setStatus(s => {
-      if (s === 'running') {
-        if (timerRef.current) clearInterval(timerRef.current);
-        return 'paused';
-      }
-      return s;
+    ws.addEventListener('message', (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'training:progress') {
+          const p = msg.payload;
+          setCurrentEpoch(p.currentEpoch ?? 0);
+          if (p.history && Array.isArray(p.history)) {
+            setHistory(
+              p.history.map((r: any) => ({
+                epoch:     r.epoch,
+                trainLoss: r.trainLoss,
+                valLoss:   r.valLoss,
+                trainAcc:  r.trainAccuracy,
+                valAcc:    r.valAccuracy,
+              }))
+            );
+          }
+        }
+        if (msg.type === 'training:complete') {
+          setStatus('completed');
+          addToast('Training complete', 'success');
+          ws.close();
+        }
+        if (msg.type === 'training:error') {
+          setStatus('error');
+          setErrorMsg(msg.payload?.error ?? 'Training failed');
+          addToast(msg.payload?.error ?? 'Training failed', 'error');
+          ws.close();
+        }
+      } catch {}
+    });
+
+    ws.addEventListener('error', () => {
+      setStatus('error');
+      setErrorMsg('WebSocket connection lost');
+      addToast('Lost connection to training stream', 'error');
     });
   };
 
-  const latest = history[history.length - 1];
-  const progress = totalEpochs > 0 ? (currentEpoch / config.epochs) * 100 : 0;
+  const handleStop = async () => {
+    wsRef.current?.close();
+    wsRef.current = null;
+    setStatus('idle');
+    if (activeProject) {
+      await fetch('/api/build/abort', { method: 'POST' }).catch(() => {});
+    }
+  };
+
+  const latest  = history[history.length - 1];
+  const progress = config.epochs > 0 ? (currentEpoch / config.epochs) * 100 : 0;
 
   return (
     <div className="flex flex-col h-full">
@@ -96,11 +131,20 @@ export function TrainingPanel() {
             <span className="w-1.5 h-1.5 rounded-full bg-success" /> Complete
           </span>
         )}
+        {status === 'error' && (
+          <span className="text-xs text-error flex items-center gap-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-error" /> Error
+          </span>
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
-        {/* Config */}
-        {status === 'idle' && (
+        {errorMsg && (
+          <p className="text-xs text-error bg-error/10 rounded px-2 py-1">{errorMsg}</p>
+        )}
+
+        {/* Config — only editable when idle */}
+        {(status === 'idle' || status === 'error') && (
           <div className="ne-card space-y-2">
             <p className="text-xs text-text-secondary font-medium">Configuration</p>
             <div className="grid grid-cols-2 gap-2">
@@ -136,12 +180,11 @@ export function TrainingPanel() {
                 <label className="ne-label block mb-1">Architecture</label>
                 <select
                   value={config.architecture}
-                  onChange={e => setConfig(c => ({ ...c, architecture: e.target.value }))}
+                  onChange={e => setConfig(c => ({ ...c, architecture: e.target.value as 'mlp' | 'cnn' }))}
                   className="ne-input w-full text-xs py-1"
                 >
                   <option value="mlp">MLP</option>
                   <option value="cnn">CNN</option>
-                  <option value="mobilenet">MobileNet</option>
                 </select>
               </div>
             </div>
@@ -149,7 +192,7 @@ export function TrainingPanel() {
         )}
 
         {/* Progress */}
-        {status !== 'idle' && (
+        {(status === 'running' || status === 'paused' || status === 'completed') && (
           <div className="ne-card space-y-2">
             <div className="flex items-center justify-between text-xs">
               <span className="text-text-secondary">
@@ -157,25 +200,25 @@ export function TrainingPanel() {
               </span>
               <span className={clsx(
                 'font-medium',
-                status === 'running' ? 'text-accent' :
-                status === 'paused' ? 'text-warning' :
-                'text-success'
+                status === 'running'   ? 'text-accent'   :
+                status === 'paused'    ? 'text-warning'   :
+                                         'text-success'
               )}>
                 {status.charAt(0).toUpperCase() + status.slice(1)}
               </span>
             </div>
             <div className="h-1.5 bg-bg-deep rounded-full overflow-hidden">
               <div
-                className="h-full bg-accent rounded-full transition-all duration-400"
+                className="h-full bg-accent rounded-full transition-all duration-300"
                 style={{ width: `${progress}%` }}
               />
             </div>
             {latest && (
               <div className="grid grid-cols-2 gap-2 text-xs text-text-muted pt-1">
                 <span>Train Loss: <span className="text-text-secondary">{latest.trainLoss.toFixed(4)}</span></span>
-                <span>Val Loss: <span className="text-text-secondary">{latest.valLoss.toFixed(4)}</span></span>
-                <span>Train Acc: <span className="text-success">{(latest.trainAcc * 100).toFixed(1)}%</span></span>
-                <span>Val Acc: <span className="text-model">{(latest.valAcc * 100).toFixed(1)}%</span></span>
+                <span>Val Loss:   <span className="text-text-secondary">{latest.valLoss.toFixed(4)}</span></span>
+                <span>Train Acc:  <span className="text-success">{(latest.trainAcc * 100).toFixed(1)}%</span></span>
+                <span>Val Acc:    <span className="text-model">{(latest.valAcc * 100).toFixed(1)}%</span></span>
               </div>
             )}
           </div>
@@ -192,10 +235,10 @@ export function TrainingPanel() {
                   <YAxis domain={['auto', 'auto']} tick={{ fill: '#4E5566', fontSize: 9 }} width={24} />
                   <Tooltip
                     contentStyle={{ background: '#1B1F2A', border: '1px solid #252A36', fontSize: 10 }}
-                    formatter={(v: any, name: string) => [Number(v).toFixed(4), name]}
+                    formatter={(v: any, n: string) => [Number(v).toFixed(4), n]}
                   />
                   <Line type="monotone" dataKey="trainLoss" name="Train" stroke="#5E9BFF" strokeWidth={1.5} dot={false} isAnimationActive={false} />
-                  <Line type="monotone" dataKey="valLoss" name="Val" stroke="#F87171" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="valLoss"   name="Val"   stroke="#F87171" strokeWidth={1.5} dot={false} isAnimationActive={false} />
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -208,10 +251,10 @@ export function TrainingPanel() {
                   <YAxis domain={[0, 1]} tick={{ fill: '#4E5566', fontSize: 9 }} width={24} tickFormatter={v => `${(v * 100).toFixed(0)}%`} />
                   <Tooltip
                     contentStyle={{ background: '#1B1F2A', border: '1px solid #252A36', fontSize: 10 }}
-                    formatter={(v: any, name: string) => [`${(Number(v) * 100).toFixed(1)}%`, name]}
+                    formatter={(v: any, n: string) => [`${(Number(v) * 100).toFixed(1)}%`, n]}
                   />
                   <Line type="monotone" dataKey="trainAcc" name="Train" stroke="#34D399" strokeWidth={1.5} dot={false} isAnimationActive={false} />
-                  <Line type="monotone" dataKey="valAcc" name="Val" stroke="#A78BFA" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="valAcc"   name="Val"   stroke="#A78BFA" strokeWidth={1.5} dot={false} isAnimationActive={false} />
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -236,19 +279,14 @@ export function TrainingPanel() {
 
       {/* Controls */}
       <div className="flex gap-2 p-3 border-t border-border">
-        {status === 'idle' || status === 'completed' ? (
+        {status === 'idle' || status === 'error' || status === 'completed' ? (
           <button onClick={handleStart} className="ne-btn-primary text-xs flex-1">
             <Play size={11} /> {status === 'completed' ? 'Retrain' : 'Start Training'}
           </button>
         ) : (
-          <>
-            <button onClick={handlePause} className="ne-btn-ghost text-xs flex-1">
-              <Pause size={11} /> {status === 'paused' ? 'Resume' : 'Pause'}
-            </button>
-            <button onClick={handleStop} className="ne-btn-danger text-xs flex-1">
-              <Square size={11} /> Stop
-            </button>
-          </>
+          <button onClick={handleStop} className="ne-btn-ghost text-xs flex-1 text-error">
+            <Square size={11} /> Stop
+          </button>
         )}
       </div>
     </div>

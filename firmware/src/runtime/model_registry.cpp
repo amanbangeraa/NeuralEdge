@@ -34,3 +34,12 @@ const RuntimeModel* model_registry_get(const char* id) {
 void model_registry_clear() {
     memset(&s_registry, 0, sizeof(s_registry));
 }
+
+size_t model_registry_count() {
+    return s_registry.count;
+}
+
+const RuntimeModel* model_registry_at(size_t i) {
+    if (i >= s_registry.count) return nullptr;
+    return &s_registry.models[i];
+}

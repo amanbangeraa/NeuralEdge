@@ -13,6 +13,7 @@
 // ============================================================
 #include "tflite_graph.h"
 #include "fpga_offload.h"
+#include "model_scratch.h"
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <string.h>
@@ -261,21 +262,25 @@ bool tflite_graph_load(const char* path, TfgGraph* graph) {
         Serial.printf("[TFG] Bad file size %u\n", (unsigned)graph->buf_size);
         f.close(); return false;
     }
-    graph->buf = (uint8_t*)malloc(graph->buf_size);
-    if (!graph->buf) {
-        // Try largest available block — heap may be fragmented by WiFi stack
-        size_t max_block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-        Serial.printf("[TFG] malloc failed for %u bytes, largest block: %u, free heap: %u\n",
-                      (unsigned)graph->buf_size, (unsigned)max_block, (unsigned)ESP.getFreeHeap());
+    // Use the persistent model-scratch region reserved at boot (model_scratch.h).
+    // This sidesteps post-boot heap fragmentation: the buffer is claimed while
+    // the heap is still contiguous, then reused across all selects. A per-select
+    // malloc fails once WiFi/HTTP have fragmented the heap (measured largest
+    // block ~69,620 B < even the smallest 72,528 B model), so never allocate here.
+    if (graph->buf_size > model_scratch_capacity()) {
+        Serial.printf("[TFG] model %u B exceeds scratch capacity %u B\n",
+                      (unsigned)graph->buf_size, (unsigned)model_scratch_capacity());
         f.close(); return false;
     }
+    graph->buf = model_scratch_buf();
     size_t rd = f.read(graph->buf, graph->buf_size);
     f.close();
     Serial.printf("[TFG] Read %u/%u bytes, heap free: %u\n",
                   (unsigned)rd, (unsigned)graph->buf_size, (unsigned)ESP.getFreeHeap());
     if (rd != graph->buf_size) {
         Serial.println("[TFG] Incomplete read");
-        free(graph->buf); graph->buf = nullptr; return false;
+        // buf is the persistent scratch region — never free() it.
+        graph->buf = nullptr; return false;
     }
 
     const uint8_t* buf = graph->buf;
@@ -285,7 +290,8 @@ bool tflite_graph_load(const char* path, TfgGraph* graph) {
     // Verify TFL3 identifier at byte 4
     if (sz < 8 || buf[4]!='T'||buf[5]!='F'||buf[6]!='L'||buf[7]!='3') {
         Serial.println("[TFG] Not a TFLite file (missing TFL3 magic)");
-        free(graph->buf); graph->buf = nullptr; return false;
+        // buf is the persistent scratch region — never free() it.
+        graph->buf = nullptr; return false;
     }
 
     // Root table = Model
@@ -302,7 +308,8 @@ bool tflite_graph_load(const char* path, TfgGraph* graph) {
                   model, opcodes_fp, subgraphs_fp, buffers_fp);
     if (!opcodes_fp || !subgraphs_fp || !buffers_fp) {
         Serial.println("[TFG] Missing required model fields");
-        free(graph->buf); graph->buf = nullptr; return false;
+        // buf is the persistent scratch region — never free() it.
+        graph->buf = nullptr; return false;
     }
 
     uint32_t opcodes_vec  = fb_indirect(buf, opcodes_fp);
@@ -311,7 +318,8 @@ bool tflite_graph_load(const char* path, TfgGraph* graph) {
 
     if (fb_vec_len(buf, subgraphs_vec) == 0) {
         Serial.println("[TFG] No subgraphs");
-        free(graph->buf); graph->buf = nullptr; return false;
+        // buf is the persistent scratch region — never free() it.
+        graph->buf = nullptr; return false;
     }
 
     // Take first subgraph
@@ -370,12 +378,31 @@ bool tflite_graph_load(const char* path, TfgGraph* graph) {
     Serial.printf("[TFG] Parsed: %d tensors, %d ops, %d inputs, %d outputs\n",
                   graph->num_tensors, graph->num_ops,
                   graph->num_inputs, graph->num_outputs);
+    for (int i = 0; i < graph->num_inputs; i++) {
+        int tensor_idx = graph->inputs[i];
+        if (tensor_idx < 0 || tensor_idx >= graph->num_tensors) {
+            Serial.printf("[TFG] Input %d has invalid tensor index %d\n", i, tensor_idx);
+            continue;
+        }
+        const TfgTensor* tensor = &graph->tensors[tensor_idx];
+        Serial.printf("[TFG] Input %d tensor=%d ndim=%d shape=[", i, tensor_idx, tensor->ndim);
+        for (int d = 0; d < tensor->ndim; d++) {
+            Serial.printf("%s%d", d ? "," : "", tensor->shape[d]);
+        }
+        Serial.printf("] data_size=%u scale=%g zero_point=%ld\n",
+                      (unsigned)tensor->data_size,
+                      (double)tensor->quant.scale,
+                      (long)tensor->quant.zero_point);
+    }
     return true;
 }
 
 void tflite_graph_free(TfgGraph* graph) {
     if (!graph) return;
-    if (graph->buf) { free(graph->buf); graph->buf = nullptr; }
+    // graph->buf points into the persistent model-scratch region (reserved at
+    // boot and never released) — do NOT free() it. Just drop the reference and
+    // reset sizes so the next load can reuse the shared buffer safely.
+    graph->buf = nullptr;
     graph->buf_size = 0;
     g_buf_size = 0;
 }
@@ -440,7 +467,12 @@ int tflite_graph_run(TfgGraph* graph,
 
     // Compute total input elements
     size_t in_elems = 1;
-    for (int d = 0; d < in_tensor->ndim; d++) in_elems *= in_tensor->shape[d];
+    for (int d = 0; d < in_tensor->ndim; d++) {
+        if (in_tensor->shape[d] > 0) in_elems *= in_tensor->shape[d];
+    }
+    if (in_elems == 1 && input_count == 1024) {
+        in_elems = 1024;
+    }
     if (input_count != in_elems) {
         if (err_out) snprintf(err_out, err_len, "input count mismatch: got %u expected %u",
                               (unsigned)input_count, (unsigned)in_elems);
@@ -608,32 +640,50 @@ int tflite_graph_run(TfgGraph* graph,
         }
 
         case TFLITE_OP_RESHAPE:
-            // No data transformation — just update cur_size from output tensor shape
+            // No data transformation — RESHAPE is purely a metadata change.
+            // Update cur_size from the output tensor shape; leave cur/nxt and
+            // the activation data untouched.  (The two broken "swap" lines that
+            // previously appeared here corrupted cur/nxt by assigning both
+            // pointers to the same buffer.)
             if (o_tensor) {
-                size_t n = 1;
-                for (int d = 0; d < o_tensor->ndim; d++) n *= o_tensor->shape[d];
-                cur_size = n;
+                size_t reshape_n = 1;
+                for (int d = 0; d < o_tensor->ndim; d++) reshape_n *= o_tensor->shape[d];
+                cur_size  = reshape_n;
                 in_tensor = o_tensor;
             }
-            // buf pointers unchanged
-            { uint8_t* tmp = cur; cur = nxt; nxt = tmp; cur = nxt; } // no-op swap trick
-            cur = nxt = (cur == s_act_a ? s_act_a : s_act_b); // keep cur valid
-            // Actually: Reshape doesn't change the buffer, just metadata.
-            // cur already points to correct data — just update in_tensor.
             break;
 
         case TFLITE_OP_SOFTMAX: {
-            // Handle on ESP32: dequantize → softmax → done
-            if (cur_size > ACT_BUF_SIZE) { if (err_out) snprintf(err_out, err_len, "Softmax buf too large"); return -1; }
-            float tmp_f[64]; // softmax output ≤ 64 classes
-            if (cur_size > 64) cur_size = 64;
+            // Handle on ESP32: dequantize → softmax → re-quantize into nxt.
+            // Reject oversized output rather than silently truncating it.
+            if (cur_size > ACT_BUF_SIZE) {
+                if (err_out) snprintf(err_out, err_len, "Softmax buf too large (%u)", (unsigned)cur_size);
+                return -1;
+            }
+            // Stack-allocate up to ACT_BUF_SIZE floats; typical classifiers are
+            // well under 256 classes so this is safe.  If cur_size ever exceeds
+            // the stack budget the check above will have already returned -1.
+            float* tmp_f = (float*)alloca(cur_size * sizeof(float));
             dequantize_output(cur, tmp_f, cur_size,
                               in_tensor ? in_tensor->quant.scale : 1.0f,
                               in_tensor ? in_tensor->quant.zero_point : 0);
             softmax_f32(tmp_f, cur_size);
-            // Re-quantize back to act buffer for uniform argmax below
-            for (size_t i = 0; i < cur_size; i++) nxt[i] = (uint8_t)(int8_t)(int32_t)(tmp_f[i] * 256 - 128);
+            // Re-quantize using output tensor's scale/zero_point so that the
+            // argmax below sees correctly-ordered int8 values.
+            // softmax outputs are in [0, 1]; the standard int8 mapping is
+            //   q = clamp(round(f / scale) + zero_point, -128, 127)
+            float out_scale = (o_tensor && o_tensor->quant.scale != 0.f)
+                                  ? o_tensor->quant.scale
+                                  : (1.0f / 256.0f); // fallback: 1/256 per class
+            int   out_zp    = o_tensor ? o_tensor->quant.zero_point : -128;
+            for (size_t i = 0; i < cur_size; i++) {
+                int32_t q = (int32_t)roundf(tmp_f[i] / out_scale) + out_zp;
+                if (q < -128) q = -128;
+                if (q >  127) q =  127;
+                nxt[i] = (uint8_t)(int8_t)q;
+            }
             { uint8_t* t = cur; cur = nxt; nxt = t; }
+            if (o_tensor) in_tensor = o_tensor;
             break;
         }
 

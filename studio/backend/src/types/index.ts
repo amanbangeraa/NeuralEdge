@@ -11,6 +11,7 @@ export type ProjectType =
   | 'keyword_spotting'
   | 'industrial_monitoring'
   | 'vision'
+  | 'thermal_webui'
   | 'blank';
 
 export type ProjectLanguage = 'cpp' | 'python' | 'rust';
@@ -155,11 +156,11 @@ export interface ModelInfo {
 }
 
 export interface BenchmarkResult {
-  latencyMs: number;
-  fps: number;
-  fpgaUtil: number;
-  bramUtil: number;
-  dspUtil: number;
+  latencyMs: number | null;
+  fps: number | null;
+  fpgaUtil: number | null;
+  bramUtil: number | null;
+  dspUtil: number | null;
   memoryBytes: number;
   timestamp: string;
 }

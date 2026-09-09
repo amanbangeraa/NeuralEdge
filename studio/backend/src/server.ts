@@ -7,6 +7,24 @@ import cors from 'cors';
 import { createServer } from 'http';
 import path from 'path';
 
+import {
+  ToolchainRegistry,
+  ToolchainDetector,
+  PythonProvider,
+  NodeProvider,
+  RustProvider,
+  GitProvider,
+  PlatformIOProvider,
+  EspIdfProvider,
+  VivadoProvider,
+  YosysProvider,
+  OpenOCDProvider,
+  CMakeProvider,
+  NinjaProvider,
+  GccProvider,
+  ClangProvider,
+} from '../toolchains';
+
 import { ProjectService } from './services/ProjectService';
 import { DeviceService } from './services/DeviceService';
 import { BuildService } from './services/BuildService';
@@ -20,10 +38,20 @@ import { createModelRoutes } from './routes/models';
 import { createBuildRoutes } from './routes/build';
 import { createTerminalRoutes } from './routes/terminal';
 
+// ─── App Setup ────────────────────────────────────────────────────────────────
 const PORT = parseInt(process.env.PORT || '3001', 10);
 const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:5173';
 
-// ─── App Setup ────────────────────────────────────────────────────────────────
+// Build the real toolchain registry once at startup and detect on-demand
+const toolchainRegistry = new ToolchainRegistry();
+for (const Provider of [
+  PythonProvider, NodeProvider, RustProvider, GitProvider,
+  PlatformIOProvider, EspIdfProvider, VivadoProvider, YosysProvider,
+  OpenOCDProvider, CMakeProvider, NinjaProvider, GccProvider, ClangProvider,
+]) {
+  toolchainRegistry.registerProvider(new (Provider as any)());
+}
+const toolchainDetector = new ToolchainDetector(toolchainRegistry);
 
 const app = express();
 const server = createServer(app);
@@ -85,21 +113,23 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-// Toolchains info
-app.get('/api/toolchains', (_req, res) => {
-  res.json({
-    ok: true,
-    data: [
-      { id: 'python', displayName: 'Python', status: 'installed', version: '3.11.0' },
-      { id: 'git', displayName: 'Git', status: 'installed', version: '2.43.0' },
-      { id: 'platformio', displayName: 'PlatformIO', status: 'installed', version: '6.1.11' },
-      { id: 'esp-idf', displayName: 'ESP-IDF', status: 'not_installed', version: null },
-      { id: 'vivado', displayName: 'Vivado', status: 'not_installed', version: null },
-      { id: 'cmake', displayName: 'CMake', status: 'installed', version: '3.28.1' },
-      { id: 'rust', displayName: 'Rust / Cargo', status: 'installed', version: '1.76.0' },
-      { id: 'node', displayName: 'Node.js', status: 'installed', version: process.version },
-    ],
-  });
+// Toolchains info — real detection via ToolchainDetector
+app.get('/api/toolchains', async (_req, res) => {
+  try {
+    const results = await toolchainDetector.detectAll();
+    const data = Array.from(results.values()).map(tc => ({
+      id: tc.id,
+      displayName: tc.displayName,
+      status: tc.status,
+      version: tc.version,
+      executablePath: tc.executablePath,
+      category: tc.category,
+      error: tc.error,
+    }));
+    res.json({ ok: true, data });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 // ─── Static Frontend (production) ────────────────────────────────────────────

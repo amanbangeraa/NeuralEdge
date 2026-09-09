@@ -244,45 +244,93 @@ export class DeviceService extends EventEmitter {
     this.emit('device:restarting');
   }
 
-  // ─── Mock Telemetry for Development ──────────────────────────────────────
+  // ─── Mock Telemetry for Development — REMOVED ────────────────────────────
+  // All telemetry is now sourced from real serial data via parseTelemetry()
+  // and real HTTP polling via getEsp32Status(). There is no synthetic data.
 
-  startMockTelemetry(): void {
-    let fps = 54;
-    let latency = 18.4;
+  // ─── Network Device Methods ───────────────────────────────────────────────
 
-    setInterval(() => {
-      if (!this.mcu) return;
+  async connectNetworkDevice(host: string): Promise<ConnectedDevices> {
+    // Fetch real status from the ESP32 firmware's /status endpoint
+    const status = await this.getEsp32Status(host);
+    if (!status.ok) {
+      throw new Error(`ESP32 at ${host} returned: ${status.error || 'unreachable'}`);
+    }
 
-      fps = 50 + Math.random() * 10;
-      latency = 16 + Math.random() * 6;
+    const device: MCUDevice = {
+      id: uuidv4(),
+      displayName: `ESP32 (${host})`,
+      board: 'esp32dev',
+      port: `http://${host}`,
+      baudRate: 0, // not applicable for network devices
+      firmwareVersion: status.firmware_version ?? null,
+      status: 'connected',
+      ramUsed: status.free_heap != null ? (327680 - status.free_heap) : 0,
+      ramTotal: 327680,
+      flashUsed: 0,
+      flashTotal: 4194304,
+      wifiConnected: true,
+      wifiIp: host,
+      wifiSsid: null,
+      lastSeen: new Date().toISOString(),
+    };
+    this.mcu = device;
 
-      const metrics = {
-        fps: parseFloat(fps.toFixed(1)),
-        inferenceLatencyMs: parseFloat(latency.toFixed(2)),
-        cpuUsage: 10 + Math.random() * 15,
-        fpgaUtil: 58 + Math.random() * 10,
-        bramUtil: 48 + Math.random() * 8,
-        dspUtil: 44 + Math.random() * 10,
-        uartTransferMs: 3.5 + Math.random() * 2,
-        heapUsedBytes: 44000 + Math.floor(Math.random() * 5000),
-        heapTotalBytes: 327680,
-        stackUsedBytes: 7000 + Math.floor(Math.random() * 2000),
-        stackTotalBytes: 32768,
-        timestamp: new Date().toISOString(),
-      };
+    // Reflect the real FPGA link state reported by the firmware
+    const fpgaLinked: boolean = !!status.fpga_link;
+    this.accelerator = {
+      id: uuidv4(),
+      displayName: 'NeuralEdge FPGA',
+      linkType: 'spi',
+      linkSpeed: 40000000,
+      runtimeVersion: null,
+      status: fpgaLinked ? 'nominal' : 'not_detected',
+      clockMhz: 0,
+      temperatureC: null,
+      dspUsage: 0,
+      bramUsage: 0,
+      currentModel: status.active_model_id ?? null,
+      health: fpgaLinked ? 'Nominal' : 'Not detected',
+    };
 
-      this.emit('profiler:metrics', metrics);
+    this.emit('device:connected', { mcu: this.mcu, accelerator: this.accelerator });
+    return this.getConnectedDevices();
+  }
 
-      if (this.accelerator) {
-        this.accelerator.dspUsage = metrics.dspUtil;
-        this.accelerator.bramUsage = metrics.bramUtil;
-        this.accelerator.temperatureC = 40 + Math.random() * 8;
-      }
+  async getEsp32Status(host: string): Promise<any> {
+    try {
+      const resp = await fetch(`http://${host}/status`, { signal: AbortSignal.timeout(3000) });
+      return await resp.json();
+    } catch (err: any) {
+      return { ok: false, error: err.message };
+    }
+  }
 
-      if (this.mcu) {
-        this.mcu.ramUsed = metrics.heapUsedBytes;
-      }
-    }, 1000);
+  async uploadModelToEsp32(host: string, modelPath: string): Promise<any> {
+    const fs = await import('fs-extra');
+    const FormData = (await import('form-data')).default;
+
+    if (!await fs.pathExists(modelPath)) {
+      throw new Error(`Model file not found: ${modelPath}`);
+    }
+
+    const form = new FormData();
+    form.append('model', fs.createReadStream(modelPath));
+
+    // Node 20 has global fetch; use it directly with form-data headers
+    const resp = await fetch(`http://${host}/upload`, {
+      method: 'POST',
+      // @ts-ignore — form-data is compatible with fetch body
+      body: form,
+      headers: form.getHeaders(),
+      signal: AbortSignal.timeout(60000),
+    });
+
+    const payload = await resp.json() as any;
+    if (!resp.ok || payload.ok === false) {
+      throw new Error(payload.message ?? `Upload failed: HTTP ${resp.status}`);
+    }
+    return payload;
   }
 
   destroy(): void {

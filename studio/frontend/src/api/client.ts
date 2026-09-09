@@ -74,9 +74,6 @@ export const devicesApi = {
 
   sendSerial: (data: string) =>
     http.post('/devices/serial/send', { data }).then(r => r.data),
-
-  startMock: () =>
-    http.post('/devices/mock').then(r => r.data),
 };
 
 // ─── Models ──────────────────────────────────────────────────────────────────

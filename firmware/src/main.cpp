@@ -6,6 +6,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include <LittleFS.h>
 #include "esp_camera.h"
 
@@ -13,6 +14,7 @@
 #include "http_server.h"
 #include "ne_runtime/runtime_manager.h"
 #include "model_descriptor.h"
+#include "model_scratch.h"
 
 #ifndef FACE_IMG_W
 #define FACE_IMG_W 96
@@ -76,7 +78,7 @@
 #warning "No CAMERA_MODEL_* build flag selected; camera inference will be disabled."
 #endif
 
-static uint8_t s_face_input[FACE_IMG_W * FACE_IMG_H * 3];
+static uint8_t* s_face_input = nullptr;
 static char s_labels[FACE_MAX_LABELS][FACE_LABEL_LEN];
 static int s_label_count = 0;
 static bool s_camera_ready = false;
@@ -86,26 +88,53 @@ static uint32_t s_last_infer_ms = 0;
 // Wi-Fi connection helper
 // -----------------------------------------------------------
 static bool wifi_connect() {
-    Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    // Retry up to 3 times before falling back to AP mode.
+    // Each attempt uses a fresh begin() call which avoids the
+    // "Set status to INIT" mid-connect reset seen with a single long wait.
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        Serial.printf("[WiFi] Connecting to %s (attempt %d/3)", WIFI_SSID, attempt);
+        WiFi.disconnect(true);
+        delay(100);
+        WiFi.mode(WIFI_STA);
+        WiFi.setHostname(MDNS_HOSTNAME);
+        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-    uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED) {
-        if (millis() - t0 > WIFI_TIMEOUT_MS) {
-            Serial.println("\n[WiFi] Timeout — starting AP mode");
-            WiFi.mode(WIFI_AP);
-            WiFi.softAP(AP_SSID, AP_PASSWORD);
-            Serial.printf("[WiFi] AP IP: %s\n",
-                          WiFi.softAPIP().toString().c_str());
-            return false;   // AP mode, no STA
+        uint32_t t0 = millis();
+        while (WiFi.status() != WL_CONNECTED) {
+            if (millis() - t0 > WIFI_TIMEOUT_MS) {
+                Serial.printf("\n[WiFi] Attempt %d timed out\n", attempt);
+                break;
+            }
+            delay(500);
+            Serial.print(".");
         }
-        delay(500);
-        Serial.print(".");
+
+        if (WiFi.status() == WL_CONNECTED) {
+            Serial.printf("\n[WiFi] Connected — IP: %s  free_heap: %u B\n",
+                          WiFi.localIP().toString().c_str(),
+                          (unsigned)ESP.getFreeHeap());
+            if (MDNS.begin(MDNS_HOSTNAME)) {
+                MDNS.addService("http", "tcp", HTTP_PORT);
+                Serial.printf("[mDNS] Device available at http://%s.local/\n", MDNS_HOSTNAME);
+            } else {
+                Serial.println("[mDNS] Startup failed — use the printed IP address");
+            }
+            return true;
+        }
     }
-    Serial.printf("\n[WiFi] Connected — IP: %s\n",
-                  WiFi.localIP().toString().c_str());
-    return true;
+
+    // All attempts failed — start fallback AP
+    Serial.println("[WiFi] All attempts failed — starting AP mode");
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_AP);
+    if (!WiFi.softAP(AP_SSID, AP_PASSWORD)) {
+        Serial.println("[WiFi] FATAL: fallback AP could not be started");
+        return false;
+    }
+    Serial.printf("[WiFi] AP ready — connect to '%s', then use http://%s/\n",
+                  AP_SSID,
+                  WiFi.softAPIP().toString().c_str());
+    return false;
 }
 
 static bool camera_init_face() {
@@ -140,6 +169,13 @@ static bool camera_init_face() {
     esp_err_t err = esp_camera_init(&config);
     if (err != ESP_OK) {
         Serial.printf("[CAM] Init failed: 0x%x\n", err);
+        return false;
+    }
+
+    s_face_input = static_cast<uint8_t*>(malloc(FACE_IMG_W * FACE_IMG_H * 3));
+    if (!s_face_input) {
+        Serial.println("[CAM] Input buffer allocation failed");
+        esp_camera_deinit();
         return false;
     }
 
@@ -204,7 +240,7 @@ static inline void rgb565_to_rgb888(uint16_t px, uint8_t& r, uint8_t& g, uint8_t
 }
 
 static bool capture_face_input() {
-    if (!s_camera_ready) return false;
+    if (!s_camera_ready || !s_face_input) return false;
 
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) {
@@ -239,7 +275,7 @@ static void run_face_inference_once() {
     if (!runtime_manager_ready()) return;
     if (!capture_face_input()) return;
 
-    RuntimeRunRequest req{s_face_input, sizeof(s_face_input)};
+    RuntimeRunRequest req{s_face_input, (size_t)(FACE_IMG_W * FACE_IMG_H * 3)};
     InferenceResult r = runtime_manager_run(&req);
     if (!r.ok) {
         Serial.printf("[FACE] inference_failed message=\"%s\" backend=%s\n",
@@ -264,46 +300,97 @@ void setup() {
     delay(200);
     Serial.println("\n=== NeuralEdge ESP32 Face Recognition Firmware ===");
 
-    // 1. File system
+    // 1. Reserve the persistent model/graph scratch buffer FIRST, before
+    // LittleFS/WiFi/HTTP allocate. Once the stack is up, the largest
+    // contiguous free block drops to ~69 KB — below even the smallest model
+    // (72,528 B) — so a per-select malloc can never succeed. Even
+    // LittleFS.begin() fragments the heap enough to block a fixed 128 KB
+    // reservation (measured: 214,856 B free but < 131,072 B contiguous), so
+    // model_scratch_init() takes the largest available block itself. Fatal
+    // if it can't even hold the largest catalog model: nothing can load.
+    if (!model_scratch_init()) {
+        Serial.println("[SYS] FATAL: model scratch reservation failed, halting");
+        while (true) delay(1000);
+    }
+
+    // 2. File system
     if (!LittleFS.begin(true /*format on fail*/)) {
         Serial.println("[FS] FATAL: LittleFS mount failed");
         while (true) delay(1000);
     }
     Serial.println("[FS] LittleFS mounted");
 
-    // 2. Wi-Fi (falls back to AP if credentials missing / timeout)
-    wifi_connect();
+    // 3. Wi-Fi (falls back to AP if credentials missing / timeout)
+    const bool station_connected = wifi_connect();
 
     // 3. Camera and label metadata for the face-recognition loop.
     s_camera_ready = camera_init_face();
     load_face_labels();
 
-    // 4. Inference engine — initialise all backends, then try to
-    //    restore whatever was previously saved. The FPGA descriptor
-    //    (DESCRIPTOR_PATH) takes priority; if absent we fall back to a
-    //    saved .tflite model (only when the TFLite backend is compiled in).
+    // 4. Inference engine — initialise all backends, then try to restore
+    //    whatever was previously saved.
+    //
+    //    Priority order (T7 catalog-first boot):
+    //      a) Catalog active id    — newest, fully-named multi-model entry
+    //      b) FPGA descriptor      — legacy descriptor path (/model.json)
+    //      c) Legacy /model.tflite — bare TFLite file without a catalog id
+    //
+    //    A failed catalog load must leave the device available for upload.
+    //    An invalid/missing active id must not prevent legacy fallback.
+    //    The face-label path (load_face_labels / face_label_for) is
+    //    independent and must not be changed.
     runtime_manager_init();
-    if (descriptor_exists()) {
-        Serial.printf("[INF] Restoring FPGA descriptor from %s\n", DESCRIPTOR_PATH);
-        if (runtime_manager_load_descriptor()) {
-            Serial.println("[INF] FPGA model ready");
-        } else {
-            Serial.println("[INF] Saved descriptor failed to load — awaiting upload");
+    {
+        bool model_restored = false;
+
+        // (a) Try catalog-first restore
+        char active_id[MODEL_ID_MAX_LEN] = "";
+        if (runtime_manager_active_model_id(active_id, sizeof(active_id)) &&
+            active_id[0] != '\0') {
+            Serial.printf("[INF] Restoring catalog model '%s'\n", active_id);
+            if (runtime_manager_model_select(active_id)) {
+                Serial.println("[INF] Catalog model ready");
+                model_restored = true;
+            } else {
+                Serial.println("[INF] Catalog restore failed — trying legacy fallback");
+            }
         }
-    } else if (LittleFS.exists(MODEL_PATH)) {
-        Serial.printf("[INF] Restoring saved TFLite model from %s\n", MODEL_PATH);
-        if (runtime_manager_load_model(MODEL_PATH)) {
-            Serial.println("[INF] Model ready");
-        } else {
-            Serial.println("[INF] Saved model failed to load — will await new upload");
+
+        // (b) FPGA descriptor fallback
+        if (!model_restored && descriptor_exists()) {
+            Serial.printf("[INF] Restoring FPGA descriptor from %s\n", DESCRIPTOR_PATH);
+            if (runtime_manager_load_descriptor()) {
+                Serial.println("[INF] FPGA model ready");
+                model_restored = true;
+            } else {
+                Serial.println("[INF] Saved descriptor failed to load — awaiting upload");
+            }
         }
-    } else {
-        Serial.println("[INF] No saved model — awaiting upload");
+
+        // (c) Legacy /model.tflite fallback
+        if (!model_restored && LittleFS.exists(MODEL_PATH)) {
+            Serial.printf("[INF] Restoring saved TFLite model from %s\n", MODEL_PATH);
+            if (runtime_manager_load_model(MODEL_PATH)) {
+                Serial.println("[INF] Model ready");
+                model_restored = true;
+            } else {
+                Serial.println("[INF] Saved model failed to load — will await new upload");
+            }
+        }
+
+        if (!model_restored) {
+            Serial.println("[INF] No saved model — awaiting upload");
+        }
     }
 
     // 5. HTTP server
+    Serial.printf("[SYS] Free heap before HTTP init: %u B\n", (unsigned)ESP.getFreeHeap());
     http_server_start();
-    Serial.println("[HTTP] Server started");
+    const IPAddress server_ip = station_connected ? WiFi.localIP() : WiFi.softAPIP();
+    Serial.printf("[HTTP] Server ready: http://%s/\n", server_ip.toString().c_str());
+    if (station_connected) {
+        Serial.printf("[HTTP] Stable hostname: http://%s.local/\n", MDNS_HOSTNAME);
+    }
     Serial.println("=================================");
 }
 

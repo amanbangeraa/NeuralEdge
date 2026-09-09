@@ -56,7 +56,8 @@ function parseInferenceResult(line: SerialLine, id: string): InferenceResult | n
     }
   }
 
-  // Demo/application patterns.
+  // Demo/application patterns — parse label/confidence from the real log line.
+  // Latency is unknown for these legacy formats; report 0 rather than a fake number.
   const detectMatch = text.match(/\[detect\]\s+(.+?)\s+@\s+([\d.]+)%/i);
   if (detectMatch) {
     return {
@@ -64,7 +65,7 @@ function parseInferenceResult(line: SerialLine, id: string): InferenceResult | n
       timestamp: line.timestamp,
       label: detectMatch[1],
       confidence: parseFloat(detectMatch[2]) / 100,
-      latencyMs: 18 + Math.random() * 5,
+      latencyMs: 0,
     };
   }
 
@@ -75,7 +76,7 @@ function parseInferenceResult(line: SerialLine, id: string): InferenceResult | n
       timestamp: line.timestamp,
       label: `Face #${faceMatch[1]}`,
       confidence: parseFloat(faceMatch[2]),
-      latencyMs: 22 + Math.random() * 5,
+      latencyMs: 0,
     };
   }
 
@@ -85,8 +86,8 @@ function parseInferenceResult(line: SerialLine, id: string): InferenceResult | n
       id,
       timestamp: line.timestamp,
       label: gestureMatch[1],
-      confidence: 0.85 + Math.random() * 0.14,
-      latencyMs: 8 + Math.random() * 3,
+      confidence: 0,
+      latencyMs: 0,
     };
   }
 

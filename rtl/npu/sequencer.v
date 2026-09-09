@@ -1,4 +1,6 @@
 // sequencer.v - NeuralEdge NPU protocol sequencer
+// Full-SPI revision: rx/tx wires now come from spi_transport.
+// Weight loading counts rx_valid pulses internally (no separate spi_slave).
 `default_nettype none
 `timescale 1ns/1ps
 
@@ -11,11 +13,11 @@ module sequencer #(
     input  wire        clk,
     input  wire        rst,
 
-    // UART RX stream, used for activation input after command ACK.
+    // SPI transport RX byte stream (commands, activations, weights all arrive here).
     input  wire [7:0]  rx_data,
     input  wire        rx_valid,
 
-    // UART TX stream, shared for ACK/DONE/output bytes.
+    // SPI transport TX byte stream (ACK/DONE/output bytes go here).
     output reg  [7:0]  tx_data,
     output reg         tx_start,
     input  wire        tx_busy,
@@ -48,13 +50,13 @@ module sequencer #(
     input  wire [7:0]  cmd_pad_h,
     input  wire [7:0]  cmd_pad_w,
 
-    // SPI weight stream status/data.
-    output reg         spi_load_start,
-    output wire [31:0] spi_target_bytes,
-    input  wire        spi_done,
-    input  wire [WT_AW-1:0] spi_waddr,
-    input  wire [7:0]  spi_wdata,
-    input  wire        spi_wren,
+    // Weight stream control/status (internal byte counter, full-SPI).
+    output reg         spi_load_start,   // pulse: resets internal weight counter
+    output wire [31:0] spi_target_bytes, // how many bytes to expect
+    output wire        spi_done,         // all weight bytes received
+    output wire [WT_AW-1:0] spi_waddr,  // write address into weight BRAM
+    output wire [7:0]  spi_wdata,       // write data
+    output wire        spi_wren,        // write enable
 
     // NPU core controls.
     output reg         core_start,
@@ -166,6 +168,34 @@ module sequencer #(
     wire [WT_AW-1:0] spi_bias_rel = spi_waddr - matrix_weight_bytes[WT_AW-1:0];
 
     assign spi_target_bytes = weight_bytes_r;
+
+    // -----------------------------------------------------------------------
+    // Internal weight/bias byte counter (replaces external spi_slave counter)
+    // Counts rx_valid pulses while in S_SPI_WAIT.
+    // -----------------------------------------------------------------------
+    reg [31:0] wt_byte_count;
+    reg [WT_AW-1:0] wt_waddr_r;
+
+    // In S_SPI_WAIT every incoming rx_valid byte is a weight/bias byte.
+    wire in_weight_phase = (state == S_SPI_WAIT);
+
+    assign spi_done  = (wt_byte_count >= weight_bytes_r) && (weight_bytes_r != 0);
+    assign spi_wren  = in_weight_phase && rx_valid;
+    assign spi_waddr = wt_waddr_r;
+    assign spi_wdata = rx_data;
+
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin
+            wt_byte_count <= 0;
+            wt_waddr_r    <= 0;
+        end else if (spi_load_start) begin
+            wt_byte_count <= 0;
+            wt_waddr_r    <= 0;
+        end else if (in_weight_phase && rx_valid) begin
+            wt_byte_count <= wt_byte_count + 32'd1;
+            wt_waddr_r    <= wt_waddr_r + 1'b1;
+        end
+    end
 
     assign wt_wen   = spi_wren && !spi_bias_byte;
     assign wt_waddr = spi_waddr;

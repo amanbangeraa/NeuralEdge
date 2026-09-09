@@ -35,7 +35,12 @@ def cmd_models(args):
 
 
 def cmd_install(args):
-    _print(NeuralEdge(args.ip, timeout=args.timeout).installModel(args.path, args.type))
+    _print(NeuralEdge(args.ip, timeout=args.timeout).installModel(
+        args.path, args.type, model_id=args.model_id, labels=args.labels))
+
+
+def cmd_select(args):
+    _print(NeuralEdge(args.ip, timeout=args.timeout).selectModel(args.model_id))
 
 
 def cmd_remove(args):
@@ -72,7 +77,16 @@ def main():
     p = sub.add_parser("install", help="Install a .tflite model or descriptor JSON")
     p.add_argument("path")
     p.add_argument("--type", choices=["tflite", "descriptor"], default=None)
+    p.add_argument("--model-id", default=None, dest="model_id",
+                   help="Catalog id to store model under (default: legacy default-tflite)")
+    p.add_argument("--labels", default=None,
+                   help="Labels file path or comma-separated label string")
     p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("select", help="Activate an installed catalog model")
+    p.add_argument("--model-id", required=True, dest="model_id",
+                   help="Catalog model id to activate")
+    p.set_defaults(func=cmd_select)
 
     p = sub.add_parser("remove", help="Remove active model artifacts")
     p.add_argument("--model-id", default=None)

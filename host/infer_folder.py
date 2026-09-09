@@ -4,10 +4,10 @@ Usage:
     python host/infer_folder.py --folder path/to/imgs  # runs all images in a folder
     python host/infer_folder.py --image path/to/img    # runs a single image
 """
-import argparse, os, urllib.request, json
+import argparse, json, os, urllib.error, urllib.request
 import numpy as np, cv2
 
-ESP32 = "http://10.26.250.44"
+ESP32 = "http://neuraledge.local"
 
 def preprocess(path):
     frame = cv2.imread(path)
@@ -19,12 +19,12 @@ def preprocess(path):
     gray = cv2.cvtColor(frame[y0:y0+side, x0:x0+side], cv2.COLOR_BGR2GRAY)
     return cv2.resize(gray, (32, 32)).flatten().astype(np.float32) / 255.0
 
-def infer(img_path):
+def infer(img_path, esp32_url):
     pixels = preprocess(img_path)
     if pixels is None:
         return None
     req = urllib.request.Request(
-        ESP32 + "/infer",
+        esp32_url.rstrip("/") + "/infer",
         data=pixels.tobytes(),
         headers={"Content-Type": "application/octet-stream"},
         method="POST"
@@ -48,7 +48,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--folder", default=None, help="Folder of images")
     ap.add_argument("--image",  default=None, help="Single image path")
+    ap.add_argument("--ip", default=ESP32.removeprefix("http://"),
+                    help="ESP32 bridge IP address or hostname")
     args = ap.parse_args()
+    esp32_url = args.ip if "://" in args.ip else f"http://{args.ip}"
 
     exts = {".jpg", ".jpeg", ".png", ".bmp"}
 
@@ -66,7 +69,7 @@ def main():
 
     human = no_human = errors = 0
     for path in files:
-        r = infer(path)
+        r = infer(path, esp32_url)
         print_result(os.path.basename(path), r)
         if r and r["ok"]:
             if r["class_id"] == 1: human += 1

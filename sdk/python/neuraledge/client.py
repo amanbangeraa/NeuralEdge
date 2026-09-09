@@ -39,9 +39,15 @@ class NeuralEdge:
         return self._session
 
     def _request(self, method: str, path: str, **kwargs):
+        requests = self._requests()
         url = f"{self.base_url}{path}"
         kwargs.setdefault("timeout", self.timeout)
-        response = self.session.request(method, url, **kwargs)
+        try:
+            response = self.session.request(method, url, **kwargs)
+        except requests.Timeout as exc:
+            raise NeuralEdgeError(f"Request timed out: {method} {url}") from exc
+        except requests.ConnectionError as exc:
+            raise NeuralEdgeError(f"Connection failed: {method} {url}") from exc
         try:
             payload = response.json()
         except Exception:
@@ -63,11 +69,19 @@ class NeuralEdge:
     def listModels(self):
         return self._request("GET", "/models").get("models", [])
 
-    def installModel(self, path: Union[str, Path], model_type: Optional[str] = None):
-        """Install a model artifact using the compatibility upload endpoint.
+    def installModel(self, path: Union[str, Path], model_type: Optional[str] = None,
+                     model_id: Optional[str] = None,
+                     labels: Optional[Union[str, Path]] = None):
+        """Install a model artifact.
 
-        Firmware Phase 2 exposes SDK metadata routes while reusing the stable
-        `/upload` install path for `.tflite` files and descriptor JSON.
+        For .tflite files, posts to /upload with optional catalog fields:
+          model_id — catalog id to store the model under (defaults to
+                     "default-tflite" legacy behavior when omitted).
+          labels   — path to a labels text file, or a newline/comma-separated
+                     string of label names.
+
+        For descriptor JSON, posts the raw JSON body to /upload (legacy path;
+        model_id and labels are embedded in the descriptor itself).
         """
         model_path = Path(path)
         if not model_path.exists():
@@ -84,10 +98,28 @@ class NeuralEdge:
                 timeout=self.timeout,
             )
         else:
+            # Resolve labels text
+            labels_text: Optional[str] = None
+            if labels is not None:
+                lp = Path(str(labels))
+                if lp.exists():
+                    labels_text = lp.read_text()
+                else:
+                    # Treat as raw string (newline or comma separated)
+                    labels_text = str(labels).replace(",", "\n")
+
+            fields: dict = {}
+            if model_id:
+                fields["model_id"] = (None, model_id)
+            if labels_text:
+                fields["labels"] = (None, labels_text)
+
             with model_path.open("rb") as fh:
+                files = {"model": (model_path.name, fh, "application/octet-stream")}
+                files.update(fields)
                 response = self.session.post(
                     upload_url,
-                    files={"model": (model_path.name, fh, "application/octet-stream")},
+                    files=files,
                     timeout=self.timeout,
                 )
         try:
@@ -98,12 +130,30 @@ class NeuralEdge:
             raise DeviceRequestError(response.status_code, payload)
         return payload
 
+    def selectModel(self, model_id: str):
+        """Activate a catalog model by id (POST /api/v1/models/select)."""
+        return self._request("POST", "/models/select", data={"model_id": model_id})
+
     def removeModel(self, model_id: Optional[str] = None):
-        params = {"model_id": model_id} if model_id else None
-        return self._request("DELETE", "/models", params=params)
+        """Delete a catalog model.
+
+        With model_id: DELETE /api/v1/models/<id>  (catalog-aware, per debug.md §6).
+        Without:       DELETE /api/v1/models        (legacy active-model delete).
+        """
+        if model_id:
+            return self._request("DELETE", f"/models/{model_id}")
+        return self._request("DELETE", "/models")
 
     def loadModel(self, model_id: str = "default-tflite"):
-        return self._request("POST", "/runtime/load", data={"model_id": model_id})
+        """Load/select an installed model by its catalog id.
+
+        Prefers POST /api/v1/models/select (catalog-aware, persists active id)
+        and falls back to /api/v1/runtime/load for backward compatibility.
+        """
+        try:
+            return self.selectModel(model_id)
+        except Exception:
+            return self._request("POST", "/runtime/load", data={"model_id": model_id})
 
     def run(self, tensor: Union[BytesLike, Iterable[float]], dtype: str = "float32", shape=None):
         """Run inference with a generic tensor payload.

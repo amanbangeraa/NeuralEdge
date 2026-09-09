@@ -9,6 +9,7 @@ const TEMPLATES = [
   { id: 'gesture_recognition', label: 'Gesture Recognition', color: 'text-fpga',     bg: 'bg-fpga/10',     icon: '✋' },
   { id: 'keyword_spotting',    label: 'Keyword Spotting',    color: 'text-warning',  bg: 'bg-warning/10',  icon: '🎙️' },
   { id: 'industrial_monitoring', label: 'Industrial',        color: 'text-info',     bg: 'bg-info/10',     icon: '🏭' },
+  { id: 'thermal_webui',       label: 'Thermal Web UI',      color: 'text-danger',   bg: 'bg-danger/10',   icon: '🔥' },
   { id: 'blank',               label: 'Blank Project',       color: 'text-text-secondary', bg: 'bg-bg-raised', icon: '📄' },
 ];
 

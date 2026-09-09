@@ -299,29 +299,109 @@ def cmd_upload(args):
         print(f"[upload] File not found: {tflite}")
         sys.exit(1)
 
-    print(f"[upload] Sending {tflite.name} ({tflite.stat().st_size//1024} KB) → http://{args.ip}/upload")
+    model_id = getattr(args, "model_id", None) or None
+    labels   = getattr(args, "labels",   None) or None
+
+    print(f"[upload] Sending {tflite.name} ({tflite.stat().st_size//1024} KB) → http://{args.ip}/upload"
+          + (f" (id={model_id})" if model_id else ""))
     if NeuralEdge:
         try:
             client = NeuralEdge(args.ip)
-            data = client.installModel(tflite, model_type="tflite")
+            data = client.installModel(tflite, model_type="tflite",
+                                       model_id=model_id, labels=labels)
             print("[upload] ✓ Model installed via SDK")
-            print(f"[upload]   Model info: {data.get('model_info')}")
+            print(f"[upload]   Model id:   {data.get('model_id', '—')}")
+            print(f"[upload]   Model info: {data.get('model_info', '—')}")
             return
         except Exception as e:
             print(f"[upload] SDK install error: {e}")
 
     import requests
     url = f"http://{args.ip}/upload"
+    fields = {}
+    if model_id:
+        fields["model_id"] = (None, model_id)
+    if labels:
+        lp = Path(labels)
+        fields["labels"] = (None, lp.read_text() if lp.exists() else labels.replace(",", "\n"))
     with open(tflite, "rb") as f:
-        r = requests.post(url, files={"model": (tflite.name, f, "application/octet-stream")})
+        files = {"model": (tflite.name, f, "application/octet-stream")}
+        files.update(fields)
+        r = requests.post(url, files=files)
     print(f"[upload] HTTP {r.status_code}")
     try:
         data = r.json()
         if data.get("ok"):
             print(f"[upload] ✓ {data.get('message')}")
-            print(f"[upload]   Model info: {data.get('model_info')}")
+            print(f"[upload]   Model id:   {data.get('model_id', '—')}")
+            print(f"[upload]   Model info: {data.get('model_info', '—')}")
         else:
             print(f"[upload] ✗ {data.get('message')}")
+    except Exception:
+        print(r.text)
+
+
+# ---------------------------------------------------------------
+# MODELS  (list catalog)
+# ---------------------------------------------------------------
+def cmd_models(args):
+    if NeuralEdge:
+        try:
+            client = NeuralEdge(args.ip)
+            models = client.listModels()
+            import json as _json
+            print(_json.dumps({"models": models}, indent=2))
+            return
+        except Exception as e:
+            print(f"[models] SDK error: {e}")
+
+    import requests
+    r = requests.get(f"http://{args.ip}/models", timeout=5)
+    print(f"[models] HTTP {r.status_code}")
+    try:
+        import json as _json
+        data = r.json()
+        models = data.get("models", [])
+        active = data.get("active_model_id")
+        print(f"[models] Catalog count: {data.get('count', len(models))}")
+        if active:
+            print(f"[models] Active model:  {active}")
+        for m in models:
+            active_marker = " *" if m.get("id") == active else ""
+            lbls = ", ".join(m.get("labels", [])[:5])
+            print(f"[models]   {m['id']}{active_marker}  {m.get('size',0)//1024} KB  [{lbls}]")
+    except Exception:
+        print(r.text)
+
+
+# ---------------------------------------------------------------
+# SELECT  (activate a catalog model)
+# ---------------------------------------------------------------
+def cmd_select(args):
+    if NeuralEdge:
+        try:
+            client = NeuralEdge(args.ip)
+            data = client.selectModel(args.model_id)
+            print(f"[select] ✓ Active model: {data.get('model_id')}")
+            print(f"[select]   Backend:      {data.get('backend', '?')}")
+            print(f"[select]   Model info:   {data.get('model_info', '?')}")
+            return
+        except Exception as e:
+            print(f"[select] SDK error: {e}")
+
+    import requests
+    r = requests.post(
+        f"http://{args.ip}/models/select",
+        data={"model_id": args.model_id},
+        timeout=10,
+    )
+    print(f"[select] HTTP {r.status_code}")
+    try:
+        data = r.json()
+        if data.get("ok"):
+            print(f"[select] ✓ Active: {data.get('model_id')}, backend: {data.get('backend')}")
+        else:
+            print(f"[select] ✗ {data.get('message')}")
     except Exception:
         print(r.text)
 
@@ -476,6 +556,26 @@ def cmd_verify(args):
     import requests
     import numpy as np
 
+    # T8: optionally select a catalog model before running verification
+    model_id = getattr(args, "model_id", None)
+    if model_id:
+        print(f"[verify] Selecting model '{model_id}' on device …")
+        try:
+            r_sel = requests.post(
+                f"http://{args.ip}/models/select",
+                data={"model_id": model_id},
+                timeout=10,
+            )
+            sel = r_sel.json()
+            if sel.get("ok"):
+                print(f"[verify] ✓ Selected {model_id} (backend={sel.get('backend')})")
+            else:
+                print(f"[verify] ✗ Select failed: {sel.get('message')}")
+                sys.exit(1)
+        except Exception as e:
+            print(f"[verify] Select request failed: {e}")
+            sys.exit(1)
+
     def parse_values():
         if args.input_file:
             text = Path(args.input_file).read_text()
@@ -601,13 +701,19 @@ def cmd_status(args):
         ready     = data.get("model_ready", False)
         backend   = data.get("active_backend", "?")
         fpga_link = data.get("fpga_link", False)
-        print(f"[status] Model ready : {'✓ yes' if ready else '✗ no'}")
-        print(f"[status] Backend     : {backend}")
-        if backend == "fpga":
-            print(f"[status] FPGA link   : {'✓ up' if fpga_link else '✗ down'}")
-        print(f"[status] Model info  : {data.get('model_info', '—')}")
-        print(f"[status] Free heap   : {data.get('free_heap', '?')} B")
-        print(f"[status] Uptime      : {data.get('uptime_s', '?')} s")
+        active_id = data.get("active_model_id")
+        count     = data.get("model_count")
+        print(f"[status] Model ready  : {'✓ yes' if ready else '✗ no'}")
+        print(f"[status] Backend      : {backend}")
+        if backend in ("fpga", "fpga_offload"):
+            print(f"[status] FPGA link    : {'✓ up' if fpga_link else '✗ down'}")
+        if active_id:
+            print(f"[status] Active model : {active_id}")
+        if count is not None:
+            print(f"[status] Catalog count: {count}")
+        print(f"[status] Model info   : {data.get('model_info', '—')}")
+        print(f"[status] Free heap    : {data.get('free_heap', '?')} B")
+        print(f"[status] Uptime       : {data.get('uptime_s', '?')} s")
     except Exception as e:
         print(f"[status] Cannot reach {url}: {e}")
 
@@ -638,6 +744,10 @@ def main():
     p.add_argument("--ip",         required=True,   help="ESP32 IP address")
     p.add_argument("--model-path", default="models/model_mlp.tflite",
                    dest="model_path", help="Path to .tflite file")
+    p.add_argument("--model-id", default=None, dest="model_id",
+                   help="Catalog id to store model under (default: legacy default-tflite)")
+    p.add_argument("--labels", default=None,
+                   help="Labels file or comma-separated label string to store alongside the model")
 
     # fpga-descriptor
     p = sub.add_parser("fpga-descriptor",
@@ -687,6 +797,18 @@ def main():
                    help="Text file containing comma/newline-separated float32 values")
     p.add_argument("--timeout", type=float, default=30.0,
                    help="HTTP timeout in seconds")
+    p.add_argument("--model-id", default=None, dest="model_id",
+                   help="Select this catalog model on the device before running verification")
+
+    # models
+    p = sub.add_parser("models", help="List models in the device catalog")
+    p.add_argument("--ip", required=True, help="ESP32 IP address")
+
+    # select
+    p = sub.add_parser("select", help="Activate a catalog model on the device")
+    p.add_argument("--ip",       required=True, help="ESP32 IP address")
+    p.add_argument("--model-id", required=True, dest="model_id",
+                   help="Catalog model id to activate")
 
     # status
     p = sub.add_parser("status", help="Check ESP32 model status")
@@ -701,6 +823,8 @@ def main():
         "infer":           cmd_infer,
         "verify":          cmd_verify,
         "status":          cmd_status,
+        "models":          cmd_models,
+        "select":          cmd_select,
     }
     dispatch[args.cmd](args)
 

@@ -15,12 +15,10 @@ file mkdir $out_dir
 # In-memory project (no .xpr written)
 create_project -in_memory -part $part
 
-# RTL sources for NPU path
+# RTL sources for NPU path (full-SPI revision)
 add_files [list \
     $rtl_dir/top_npu.v \
-    $rtl_dir/uart/uart_rx.v \
-    $rtl_dir/uart/uart_tx.v \
-    $rtl_dir/spi/spi_slave.v \
+    $rtl_dir/spi/spi_transport.v \
     $rtl_dir/npu/cmd_parser.v \
     $rtl_dir/npu/sequencer.v \
     $rtl_dir/npu/npu_core.v \

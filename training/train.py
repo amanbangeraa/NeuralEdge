@@ -1,7 +1,11 @@
 """
-train.py — Train a compact MLP on MNIST.
-Architecture: 784 -> 64 (ReLU) -> 32 (ReLU) -> 10
-Output: weights/mlp_mnist.pt
+train.py — DEPRECATED (Stage 1 / T3).
+
+Training path for a 784 -> 64 -> 32 -> 10 MLP. This architecture disagrees
+with the canonical MNIST export (784 -> 128 -> 64 -> 10). Use instead:
+    python host/host.py train --model mlp
+    python host/host.py export --model mlp --quantize
+See plans/multi_model_npu_stage1.md (T3). Kept for reference only.
 """
 import os
 import torch

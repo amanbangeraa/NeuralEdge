@@ -1,4 +1,12 @@
-# Vivado project files
+# ---- OS / editor junk ----
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+.vscode/
+
+# ---- Vivado project files ----
 vivado_proj/
 *.jou
 *.log
@@ -10,22 +18,51 @@ vivado_proj/
 *.runs/
 *.sim/
 
-# Build artefacts
+# ---- Build artefacts ----
 build/
 
-# Python
+# ---- Python ----
 __pycache__/
 *.pyc
 *.pyo
 
-# Generated data and outputs
-build/
+# ---- Python virtualenv ----
+.venv/
+
+# ---- Node / npm ----
+node_modules/
+studio/node_modules/
+studio/backend/dist/
+studio/frontend/dist/
+
+# ---- PlatformIO ----
+.pio/
+firmware/.pio/
+
+# ---- FPGA toolchain (nextpnr / prjxray sources, builds & logs) ----
+toolchain/
+
+# ---- FPGA synthesis / place & route outputs ----
+build_npu/
+*.bit
+*.fasm
+
+# ---- Redundant handoff snapshot (full repo duplicate) ----
+thermal_inference_handoff/
+*.zip
+
+# ---- Stray / unrelated local files ----
+academic.csv
+package-lock.json
+studio/image.png
+
+# ---- Generated data and outputs ----
 training/data/
 training/thermal/data/
 training/weights/
 training/thermal/weights/
 
-# MNIST hex files (not used in NeuralEdge thermal build)
+# ---- MNIST hex files (not used in NeuralEdge thermal build) ----
 rtl/hex/bias_l1.hex
 rtl/hex/bias_l2.hex
 rtl/hex/bias_l3.hex

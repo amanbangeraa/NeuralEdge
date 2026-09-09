@@ -22,6 +22,7 @@ const PROJECT_TEMPLATES: Record<ProjectType, string> = {
   keyword_spotting: 'Keyword Spotting',
   industrial_monitoring: 'Industrial Monitoring',
   vision: 'Vision',
+  thermal_webui: 'Thermal Detection Web UI',
   blank: 'Blank Project',
 };
 
@@ -190,6 +191,42 @@ void loop() {
   delay(1000);
 }
 `,
+  thermal_webui: `import struct
+import cv2
+import numpy as np
+import requests
+from flask import Flask, render_template_string, request, jsonify
+
+app = Flask(__name__)
+
+# Thermal model patch size expected by FPGA (32x32 = 1024 floats)
+PATCH_SIZE = 32
+
+@app.route("/")
+def index():
+    return "<h1>NeuralEdge Thermal WebUI Running</h1>"
+
+@app.route("/api/infer", methods=["POST"])
+def infer():
+    if "image" not in request.files or "ip" not in request.form:
+        return jsonify({"ok": False, "message": "Missing image file or ESP32 IP"}), 400
+
+    esp32_ip = request.form["ip"].strip()
+    image_bytes = request.files["image"].read()
+
+    # Process image
+    nparr = np.frombuffer(image_bytes, np.uint8)
+    frame = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
+    resized = cv2.resize(frame, (PATCH_SIZE, PATCH_SIZE))
+    float_vals = (resized.flatten().astype(np.float32) / 255.0).tolist()
+
+    buf = struct.pack(f"{len(float_vals)}f", *float_vals)
+    resp = requests.post(f"http://{esp32_ip}/infer", data=buf, headers={"Content-Type": "application/octet-stream"}, timeout=10.0)
+    return jsonify(resp.json())
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
+`,
 };
 
 export class ProjectService extends EventEmitter {
@@ -336,8 +373,9 @@ export class ProjectService extends EventEmitter {
 
     // Write starter main file
     const mainContent = TEMPLATE_MAIN_CPP[type];
+    const mainFileName = config.project.language === 'python' ? 'main.py' : 'main.cpp';
     await fs.writeFile(
-      path.join(projectPath, 'src', 'main.cpp'),
+      path.join(projectPath, 'src', mainFileName),
       mainContent,
       'utf-8'
     );

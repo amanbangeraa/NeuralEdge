@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { Search, Hammer, Rocket, Zap, Upload, Brain, Cpu, FolderOpen, Plus, Settings, GitBranch } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useStore } from '../../store/useStore';
-import { buildApi, devicesApi } from '../../api/client';
+import { buildApi } from '../../api/client';
 
 interface Command {
   id: string;
@@ -27,9 +27,6 @@ export function CommandPalette() {
     setActiveSidebarPanel,
     setActiveBottomTab,
     addToast,
-    setBuildState,
-    setMCU,
-    setAccelerator,
   } = useStore();
 
   const close = useCallback(() => {
@@ -132,22 +129,6 @@ export function CommandPalette() {
         close();
         if (!activeProject) return addToast('No project open', 'warning');
         try { await buildApi.build(activeProject.id, 'model'); } catch (e: any) { addToast(e.message, 'error'); }
-      },
-    },
-    {
-      id: 'mock-device',
-      label: 'Connect Mock Device',
-      description: 'Start a simulated device for development',
-      icon: <Cpu size={14} />,
-      category: 'Device',
-      action: async () => {
-        close();
-        try {
-          const data = await devicesApi.startMock();
-          if (data.mcu) setMCU(data.mcu);
-          if (data.accelerator) setAccelerator(data.accelerator);
-          addToast('Mock device connected', 'success');
-        } catch (e: any) { addToast(e.message, 'error'); }
       },
     },
     {

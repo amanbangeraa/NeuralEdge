@@ -1,6 +1,6 @@
 // ============================================================
 //  NeuralEdge ESP32 — http_server.cpp
-//  AsyncWebServer with 5 REST endpoints + HTML dashboard.
+//  AsyncWebServer with REST endpoints + HTML dashboard.
 // ============================================================
 
 #include "http_server.h"
@@ -8,6 +8,7 @@
 #include "model_descriptor.h"
 #include "ne_api/sdk_api.h"
 #include "ne_device/device_status.h"
+#include "ne_device/model_store.h"
 #include "ne_runtime/runtime_manager.h"
 
 #include <Arduino.h>
@@ -40,14 +41,29 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawhtml(
   button:hover { background: #2563eb; }
   button.danger { background: #ef4444; }
   button.danger:hover { background: #dc2626; }
-  input[type=file] { color: #94a3b8; font-size: .88rem; }
+  button.secondary { background: #475569; }
+  button.secondary:hover { background: #334155; }
+  input[type=file], input[type=text] { color: #94a3b8; font-size: .88rem;
+    background: #111827; border: 1px solid #374151; border-radius: 6px;
+    padding: 6px 10px; }
+  input[type=text] { width: 100%; margin-bottom: 6px; }
   textarea { width: 100%; background: #111827; border: 1px solid #374151;
              border-radius: 6px; color: #86efac; font-family: monospace;
              font-size: .8rem; padding: 10px; resize: vertical; }
   #status-dot { display: inline-block; width: 10px; height: 10px;
                 border-radius: 50%; margin-right: 6px; background: #64748b; }
   #status-dot.ready { background: #22c55e; }
-  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .model-list { margin-top: 8px; }
+  .model-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+                background: #111827; border-radius: 6px; margin-bottom: 6px;
+                border: 1px solid #2d3748; }
+  .model-item.active { border-color: #22c55e; }
+  .model-id { font-family: monospace; font-size: .82rem; color: #7dd3fc; flex: 1; }
+  .model-size { font-size: .78rem; color: #64748b; min-width: 64px; text-align: right; }
+  .active-badge { background: #166534; color: #86efac; border-radius: 4px;
+                  padding: 2px 8px; font-size: .72rem; }
+  label { font-size: .82rem; color: #94a3b8; display: block; margin-bottom: 4px; }
 </style>
 </head>
 <body>
@@ -55,9 +71,18 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawhtml(
 <p class="sub">On-device ML inference firmware</p>
 
 <div class="card">
-  <h2>Model status</h2>
+  <h2>Device status</h2>
   <p><span id="status-dot"></span><span id="status-text">Checking…</span></p>
   <p id="model-info" style="margin-top:8px;font-size:.82rem;color:#64748b"></p>
+  <p id="active-id" style="margin-top:4px;font-size:.78rem;color:#475569"></p>
+</div>
+
+<div class="card">
+  <h2>Model catalog <span id="model-count" style="color:#475569;font-weight:400"></span></h2>
+  <div class="model-list" id="model-list"><p style="color:#475569;font-size:.82rem">Loading…</p></div>
+  <div class="row" style="margin-top:10px">
+    <button class="secondary" onclick="fetchCatalog()">Refresh</button>
+  </div>
 </div>
 
 <div class="card">
@@ -66,7 +91,11 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawhtml(
     FPGA backend: POST a descriptor JSON (application/json) to /upload.<br>
     TFLite backend: upload a .tflite file below.
   </p>
-  <div class="row">
+  <label for="model-id-input">Model ID (optional — leave blank for legacy default-tflite)</label>
+  <input type="text" id="model-id-input" placeholder="e.g. iris-species">
+  <label for="labels-input">Labels (optional — one per line)</label>
+  <textarea id="labels-input" rows="3" placeholder="setosa&#10;versicolor&#10;virginica"></textarea>
+  <div class="row" style="margin-top:8px">
     <input type="file" id="model-file" accept=".tflite">
     <button onclick="uploadModel()">Upload .tflite</button>
   </div>
@@ -82,7 +111,7 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawhtml(
     placeholder="e.g. 0.1, 0.5, 0.2, 0.8, ..."></textarea>
   <div class="row" style="margin-top:10px">
     <button onclick="runInference()">Infer</button>
-    <button class="danger" onclick="deleteModel()">Delete model</button>
+    <button class="danger" onclick="deleteModel()">Delete active model</button>
   </div>
   <textarea id="infer-output" rows="6" style="margin-top:12px"
     placeholder="Result will appear here…" readonly></textarea>
@@ -96,33 +125,94 @@ async function fetchStatus() {
     const dot  = document.getElementById('status-dot');
     const txt  = document.getElementById('status-text');
     const info = document.getElementById('model-info');
+    const aid  = document.getElementById('active-id');
     if (j.model_ready) {
       dot.className = 'ready';
       const backend = j.active_backend || '?';
       const fpga = (j.fpga_link === true) ? ' | FPGA link: up' : '';
       txt.textContent = 'Model ready (' + backend + ' backend)';
-      info.textContent = j.model_info + fpga;
+      info.textContent = (j.model_info || '') + fpga;
     } else {
       dot.className = '';
       txt.textContent = 'No model loaded';
       info.textContent = '';
     }
+    const mid = j.active_model_id;
+    aid.textContent = mid ? ('Active model: ' + mid + ' | Catalog: ' + (j.model_count || 0) + ' model(s)') : '';
   } catch(e) { console.error(e); }
+}
+
+async function fetchCatalog() {
+  try {
+    const r = await fetch('/models');
+    const j = await r.json();
+    const list = document.getElementById('model-list');
+    const cnt  = document.getElementById('model-count');
+    const models = j.models || [];
+    cnt.textContent = '(' + models.length + ')';
+    if (models.length === 0) {
+      list.innerHTML = '<p style="color:#475569;font-size:.82rem">No models stored.</p>';
+      return;
+    }
+    const activeId = j.active_model_id || '';
+    list.innerHTML = models.map(m => {
+      const isActive = m.id === activeId;
+      const badge = isActive ? '<span class="active-badge">active</span>' : '';
+      const sz = m.size ? (m.size > 1024 ? (m.size/1024).toFixed(1)+' KB' : m.size+' B') : '—';
+      const lbls = (m.labels && m.labels.length) ? m.labels.slice(0,5).join(', ')+(m.labels.length>5?'…':'') : '';
+      return `<div class="model-item${isActive?' active':''}">
+        <span class="model-id">${m.id}</span>
+        ${badge}
+        <span class="model-size">${sz}</span>
+        <button class="secondary" style="padding:4px 10px;font-size:.78rem" onclick="selectModel('${m.id}')">Select</button>
+        <button class="danger" style="padding:4px 10px;font-size:.78rem" onclick="deleteModelById('${m.id}')">Delete</button>
+      </div>`;
+    }).join('');
+  } catch(e) { console.error(e); }
+}
+
+async function selectModel(id) {
+  try {
+    const fd = new FormData();
+    fd.append('model_id', id);
+    const r = await fetch('/models/select', { method: 'POST', body: fd });
+    const j = await r.json();
+    document.getElementById('upload-result').textContent =
+      j.ok ? ('Selected: ' + id) : ('Select failed: ' + (j.message || ''));
+    document.getElementById('upload-result').style.color = j.ok ? '#86efac' : '#f87171';
+    fetchStatus(); fetchCatalog();
+  } catch(e) { document.getElementById('upload-result').textContent = e.toString(); }
+}
+
+async function deleteModelById(id) {
+  if (!confirm('Delete model ' + id + '?')) return;
+  try {
+    const r = await fetch('/models/' + id, { method: 'DELETE' });
+    const j = await r.json();
+    document.getElementById('upload-result').textContent =
+      j.ok ? ('Deleted: ' + id) : ('Delete failed: ' + (j.message || ''));
+    document.getElementById('upload-result').style.color = j.ok ? '#86efac' : '#f87171';
+    fetchStatus(); fetchCatalog();
+  } catch(e) { document.getElementById('upload-result').textContent = e.toString(); }
 }
 
 async function uploadModel() {
   const f = document.getElementById('model-file').files[0];
   if (!f) return alert('Select a .tflite file first');
+  const modelId = document.getElementById('model-id-input').value.trim();
+  const labels  = document.getElementById('labels-input').value.trim();
   const fd = new FormData();
-  fd.append('model', f, 'model.tflite');
+  fd.append('model', f, f.name);
+  if (modelId) fd.append('model_id', modelId);
+  if (labels)  fd.append('labels', labels);
   const el = document.getElementById('upload-result');
   el.textContent = 'Uploading…';
   try {
     const r  = await fetch('/upload', { method: 'POST', body: fd });
     const j  = await r.json();
-    el.textContent = j.message;
+    el.textContent = j.message || (j.ok ? 'Done' : 'Error');
     el.style.color = j.ok ? '#86efac' : '#f87171';
-    fetchStatus();
+    fetchStatus(); fetchCatalog();
   } catch(e) { el.textContent = e.toString(); }
 }
 
@@ -146,15 +236,17 @@ async function runInference() {
 }
 
 async function deleteModel() {
-  if (!confirm('Delete the stored model?')) return;
+  if (!confirm('Delete the active model?')) return;
   const r = await fetch('/model', { method: 'DELETE' });
   const j = await r.json();
   document.getElementById('upload-result').textContent = j.message;
-  fetchStatus();
+  fetchStatus(); fetchCatalog();
 }
 
 fetchStatus();
+fetchCatalog();
 setInterval(fetchStatus, 5000);
+setInterval(fetchCatalog, 10000);
 </script>
 </body>
 </html>
@@ -182,7 +274,19 @@ static void handle_status(AsyncWebServerRequest* req) {
     DeviceStatusSnapshot status{};
     device_status_read(&status);
 
-    StaticJsonDocument<384> doc;
+    char active_id[MODEL_ID_MAX_LEN] = "";
+    runtime_manager_active_model_id(active_id, sizeof(active_id));
+
+    // Heap-backed: ModelCatalog is ~4.4 KB; the async-handler task stack is
+    // only 8 KB.
+    ModelCatalog* cat = (ModelCatalog*)malloc(sizeof(ModelCatalog));
+    uint16_t model_count = 0;
+    if (cat) {
+        if (model_store_catalog_load(cat)) model_count = cat->count;
+        free(cat);
+    }
+
+    StaticJsonDocument<512> doc;
     doc["ok"]             = status.ok;
     doc["model_ready"]    = status.model_ready;
     doc["model_info"]     = status.model_info;
@@ -190,8 +294,11 @@ static void handle_status(AsyncWebServerRequest* req) {
     doc["fpga_link"]      = status.fpga_link;
     doc["free_heap"]      = (int)status.free_heap;
     doc["uptime_s"]       = (int)status.uptime_s;
+    // T5-FW catalog metadata
+    doc["active_model_id"] = active_id[0] ? active_id : nullptr;
+    doc["model_count"]     = (int)model_count;
 
-    char buf[384];
+    char buf[512];
     serializeJson(doc, buf);
     sendJson(req, 200, buf);
 }
@@ -205,13 +312,31 @@ static void handle_delete_model(AsyncWebServerRequest* req) {
 }
 
 // -----------------------------------------------------------
-// POST /upload  — multipart .tflite upload
+// POST /upload  — multipart .tflite upload  (T5-FW catalog-aware)
 // -----------------------------------------------------------
-// We write the incoming file directly to LittleFS then reload
-// the inference engine from the saved file.
+// Accepts optional multipart fields:
+//   model_id — catalog id; defaults to MODEL_STORE_LEGACY_ID (legacy path)
+//   labels   — newline-separated label strings stored as catalog sidecar
+//
+// When model_id is omitted or equals MODEL_STORE_LEGACY_ID the file is
+// written to MODEL_PATH (/model.tflite) for backward compatibility and
+// also upserted into the catalog as "default-tflite".
+//
+// Storage limits are enforced by model_store_import_file(); the handler
+// streams multipart chunks directly into a LittleFS temp file so a multi-MB
+// model never has to fit in RAM (the esp32dev has ~90 KB free heap and no
+// PSRAM). On completion the temp file is adopted into the catalog.
 
-static File s_upload_file;
-static bool s_upload_ok = false;
+#define UPLOAD_TMP_PATH "/models/upload.tmp"
+
+static File         s_upload_file;           // LittleFS handle during stream
+static size_t       s_upload_len    = 0;
+static char         s_upload_id[MODEL_ID_MAX_LEN] = "";
+static char         s_upload_labels[512]          = "";  // raw label text from form
+static bool         s_upload_labels_set           = false;
+static bool         s_upload_active  = false;  // multipart file stream in progress
+static bool         s_upload_failed  = false;  // stream aborted; request handler reports it
+static char         s_upload_err[96] = "";     // deferred error body for failed streams
 
 static void handle_upload_file(AsyncWebServerRequest* req,
                                 const String& filename,
@@ -219,49 +344,77 @@ static void handle_upload_file(AsyncWebServerRequest* req,
                                 uint8_t* data,
                                 size_t len,
                                 bool final) {
+    (void)filename;
     if (index == 0) {
         Serial.printf("[HTTP] Upload start: %s\n", filename.c_str());
-        s_upload_ok = false;
-        // Remove any existing model before writing
-        if (LittleFS.exists(MODEL_PATH)) LittleFS.remove(MODEL_PATH);
-        s_upload_file = LittleFS.open(MODEL_PATH, "w");
+        s_upload_len = 0;
+        s_upload_labels_set = false;
+        s_upload_labels[0] = '\0';
+        s_upload_id[0] = '\0';
+        s_upload_failed = false;
+        s_upload_err[0] = '\0';
+        s_upload_active = true;
+
+        // Best-effort capture of model_id/labels here. The final request
+        // handler (handle_upload) re-reads them after the ENTIRE multipart
+        // body is parsed, because SDK/dashboard clients place these fields
+        // AFTER the file part — they are not available yet at index==0.
+        if (req->hasParam("model_id", true)) {
+            const String& mid = req->getParam("model_id", true)->value();
+            strncpy(s_upload_id, mid.c_str(), MODEL_ID_MAX_LEN - 1);
+            s_upload_id[MODEL_ID_MAX_LEN - 1] = '\0';
+        }
+        if (req->hasParam("labels", true)) {
+            const String& lbl = req->getParam("labels", true)->value();
+            strncpy(s_upload_labels, lbl.c_str(), sizeof(s_upload_labels) - 1);
+            s_upload_labels[sizeof(s_upload_labels) - 1] = '\0';
+            s_upload_labels_set = true;
+        }
+
+        // Open the temp file for streaming (LittleFS dir must exist).
+        if (!LittleFS.exists(MODEL_DIR) && !LittleFS.mkdir(MODEL_DIR)) {
+            Serial.println("[HTTP] upload: mkdir /models failed");
+            s_upload_failed = true;
+            strncpy(s_upload_err,
+                    R"({"ok":false,"message":"Storage not ready"})",
+                    sizeof(s_upload_err) - 1);
+            return;
+        }
+        s_upload_file = LittleFS.open(UPLOAD_TMP_PATH, "w");
         if (!s_upload_file) {
-            Serial.println("[HTTP] Cannot open file for writing");
+            Serial.println("[HTTP] upload: open temp file failed");
+            s_upload_failed = true;
+            strncpy(s_upload_err,
+                    R"({"ok":false,"message":"Storage not ready"})",
+                    sizeof(s_upload_err) - 1);
             return;
         }
     }
 
-    if (s_upload_file && len) {
-        s_upload_file.write(data, len);
+    // Stream this chunk to disk.
+    if (s_upload_file && data && len > 0) {
+        if (s_upload_file.write(data, len) != len) {
+            Serial.println("[HTTP] upload: short write");
+            s_upload_file.close();
+            s_upload_file = File();
+            LittleFS.remove(UPLOAD_TMP_PATH);
+            s_upload_failed = true;
+            strncpy(s_upload_err,
+                    R"({"ok":false,"message":"Write failed"})",
+                    sizeof(s_upload_err) - 1);
+            return;
+        }
+        s_upload_len += len;
     }
 
     if (final) {
-        size_t total = index + len;
-        if (s_upload_file) s_upload_file.close();
-        Serial.printf("[HTTP] Upload complete: %u bytes\n", (unsigned)total);
-
-        if (total == 0 || total > MODEL_MAX_BYTES) {
-            LittleFS.remove(MODEL_PATH);
-            sendJson(req, 400,
-                     R"({"ok":false,"message":"File size out of range"})");
-            return;
+        if (s_upload_file) {
+            s_upload_file.close();
+            s_upload_file = File();
         }
-
-        if (runtime_manager_load_model(MODEL_PATH)) {
-            s_upload_ok = true;
-            StaticJsonDocument<256> doc;
-            doc["ok"]         = true;
-            doc["message"]    = "Model loaded successfully";
-            doc["model_info"] = runtime_manager_model_info();
-            doc["size_bytes"] = (int)total;
-            char buf[256];
-            serializeJson(doc, buf);
-            sendJson(req, 200, buf);
-        } else {
-            LittleFS.remove(MODEL_PATH);
-            sendJson(req, 422,
-                     R"({"ok":false,"message":"Model validation failed — check TFLite schema and TENSOR_ARENA_SIZE"})");
-        }
+        // Response is deferred to handle_upload (the final request handler),
+        // which runs after the entire multipart body — including any
+        // model_id/labels fields placed after the file part — has been parsed.
     }
 }
 
@@ -272,12 +425,8 @@ static char   g_descriptor_buf[DESCRIPTOR_MAX_BYTES + 1];
 static size_t g_descriptor_len = 0;
 
 static void handle_upload(AsyncWebServerRequest* req) {
-    // JSON descriptor uploads: the body was accumulated by
-    // handle_descriptor_body (onRequestBody callback). Process it here
-    // and send the response. This is the correct ESPAsyncWebServer
-    // pattern — the final handler must send the response.
+    // JSON descriptor uploads: body accumulated by handle_descriptor_body.
     if (req->contentType().equalsIgnoreCase("application/json")) {
-        // Null-terminate the accumulated body.
         g_descriptor_buf[g_descriptor_len] = '\0';
 
         if (g_descriptor_len == 0 ||
@@ -305,11 +454,92 @@ static void handle_upload(AsyncWebServerRequest* req) {
         return;
     }
 
-    // Multipart .tflite uploads: response is sent inside the file
-    // handler above. This callback is called after the file handler
-    // completes; only send a fallback if we somehow missed it.
-    if (!req->_tempFile)
+    // Multipart .tflite uploads: the file was streamed to UPLOAD_TMP_PATH.
+    // The response is sent HERE (the final request handler), which runs after
+    // the entire multipart body — including model_id/labels fields that may
+    // follow the file part — has been parsed.
+    if (s_upload_failed) {
+        s_upload_failed = false;
+        s_upload_active = false;
+        sendJson(req, 500, s_upload_err[0] ? s_upload_err
+                          : R"({"ok":false,"message":"Upload failed"})");
+        return;
+    }
+    if (!s_upload_active) {
         sendJson(req, 400, R"({"ok":false,"message":"No file received"})");
+        return;
+    }
+    s_upload_active = false;
+
+    // Re-resolve model_id/labels now that all multipart parts are available.
+    if (req->hasParam("model_id", true)) {
+        const String& mid = req->getParam("model_id", true)->value();
+        strncpy(s_upload_id, mid.c_str(), MODEL_ID_MAX_LEN - 1);
+        s_upload_id[MODEL_ID_MAX_LEN - 1] = '\0';
+    }
+    if (req->hasParam("labels", true)) {
+        const String& lbl = req->getParam("labels", true)->value();
+        strncpy(s_upload_labels, lbl.c_str(), sizeof(s_upload_labels) - 1);
+        s_upload_labels[sizeof(s_upload_labels) - 1] = '\0';
+        s_upload_labels_set = true;
+    }
+
+    const size_t total = s_upload_len;
+    Serial.printf("[HTTP] Upload complete: %u bytes, id='%s'\n",
+                  (unsigned)total, s_upload_id[0] ? s_upload_id : "(legacy)");
+
+    if (total == 0 || total > MODEL_MAX_BYTES) {
+        LittleFS.remove(UPLOAD_TMP_PATH);
+        sendJson(req, 400,
+                 R"({"ok":false,"message":"File size out of range"})");
+        return;
+    }
+
+    // Use legacy path when no model_id supplied
+    const char* use_id = (s_upload_id[0] != '\0')
+                         ? s_upload_id
+                         : MODEL_STORE_LEGACY_ID;
+
+    ModelCatalogEntry out_entry{};
+    bool saved = model_store_import_file(use_id, UPLOAD_TMP_PATH, total,
+                                         &out_entry);
+    // import_file renames the temp into place on success; on failure the
+    // temp is gone, so only clean up when it still exists.
+    if (LittleFS.exists(UPLOAD_TMP_PATH)) LittleFS.remove(UPLOAD_TMP_PATH);
+
+    if (!saved) {
+        sendJson(req, 422,
+                 R"({"ok":false,"message":"Model save failed — check id, size, and storage budget"})");
+        return;
+    }
+
+    // Persist optional labels sidecar
+    if (s_upload_labels_set && s_upload_labels[0]) {
+        model_store_save_labels(use_id, s_upload_labels,
+                                strlen(s_upload_labels));
+    }
+
+    // Load/select the newly saved model to make it active immediately
+    bool loaded = runtime_manager_model_select(use_id);
+    if (!loaded && strcmp(use_id, MODEL_STORE_LEGACY_ID) == 0) {
+        loaded = runtime_manager_load_model(MODEL_PATH);
+    }
+
+    char active_id[MODEL_ID_MAX_LEN] = "";
+    runtime_manager_active_model_id(active_id, sizeof(active_id));
+
+    StaticJsonDocument<384> doc;
+    doc["ok"]              = true;
+    doc["message"]         = loaded ? "Model loaded successfully" : "Model saved (load pending)";
+    doc["model_id"]        = use_id;
+    doc["active_model_id"] = active_id[0] ? active_id : nullptr;
+    doc["model_info"]      = runtime_manager_model_info();
+    doc["backend"]         = runtime_manager_backend_name();
+    doc["size_bytes"]      = (int)total;
+
+    char buf[384];
+    serializeJson(doc, buf);
+    sendJson(req, 200, buf);
 }
 
 // -----------------------------------------------------------
@@ -355,8 +585,14 @@ static void handle_infer(AsyncWebServerRequest* req) {
     }
 
     if (!runtime_manager_ready()) {
+        const char* backend = runtime_manager_backend_name();
+        const bool fpga_unavailable =
+            strcmp(backend, "fpga") == 0 ||
+            strcmp(backend, "fpga_offload") == 0;
         sendJson(req, 503,
-                 R"({"ok":false,"message":"No model loaded"})");
+                 fpga_unavailable
+                     ? R"({"ok":false,"message":"FPGA unavailable"})"
+                     : R"({"ok":false,"message":"No model loaded"})");
         return;
     }
 
@@ -442,10 +678,150 @@ static void handle_descriptor_body(AsyncWebServerRequest* req,
 }
 
 // -----------------------------------------------------------
+// GET /models  — catalog listing (T5-FW)
+// -----------------------------------------------------------
+static void handle_get_models(AsyncWebServerRequest* req) {
+    // Heap-backed: 8 entries * ~550 B = 4.4 KB on an 8 KB handler stack.
+    ModelCatalogEntry* entries = (ModelCatalogEntry*)malloc(
+        MODEL_CATALOG_MAX_MODELS * sizeof(ModelCatalogEntry));
+    if (!entries) {
+        sendJson(req, 500, R"({"ok":false,"message":"OOM listing models"})");
+        return;
+    }
+    size_t count = runtime_manager_models_list(entries, MODEL_CATALOG_MAX_MODELS);
+
+    char active_id[MODEL_ID_MAX_LEN] = "";
+    runtime_manager_active_model_id(active_id, sizeof(active_id));
+
+    JsonDocument doc;
+    doc["ok"]              = true;
+    doc["count"]           = (int)count;
+    doc["active_model_id"] = active_id[0] ? active_id : nullptr;
+    JsonArray arr = doc["models"].to<JsonArray>();
+    for (size_t i = 0; i < count; ++i) {
+        const ModelCatalogEntry& e = entries[i];
+        JsonObject m = arr.add<JsonObject>();
+        m["id"]     = e.id;
+        m["name"]   = e.name;
+        m["file"]   = e.file;
+        m["size"]   = (int)e.size;
+        m["loaded"] = (active_id[0] && strcmp(active_id, e.id) == 0 &&
+                       runtime_manager_ready());
+        JsonArray lbls = m["labels"].to<JsonArray>();
+        for (uint16_t j = 0; j < e.num_labels; ++j) lbls.add(e.labels[j]);
+    }
+
+    char buf[1536];
+    serializeJson(doc, buf, sizeof(buf));
+    free(entries);
+    sendJson(req, 200, buf);
+}
+
+// -----------------------------------------------------------
+// POST /models/select  — select an active catalog model (T5-FW)
+// -----------------------------------------------------------
+static char   s_http_select_buf[MODEL_ID_MAX_LEN + 64];
+static size_t s_http_select_len = 0;
+
+static void handle_select_body_http(AsyncWebServerRequest* req,
+                                     uint8_t* data,
+                                     size_t len,
+                                     size_t index,
+                                     size_t /*total*/) {
+    (void)req;
+    if (index == 0) s_http_select_len = 0;
+    const size_t cap = sizeof(s_http_select_buf) - 1;
+    if (s_http_select_len + len > cap) return;
+    memcpy(s_http_select_buf + s_http_select_len, data, len);
+    s_http_select_len += len;
+    s_http_select_buf[s_http_select_len] = '\0';
+}
+
+static void handle_post_models_select(AsyncWebServerRequest* req) {
+    const char* model_id = nullptr;
+    String mid_str;
+
+    if (req->hasParam("model_id", true)) {
+        mid_str = req->getParam("model_id", true)->value();
+        model_id = mid_str.c_str();
+    } else if (req->hasParam("model_id")) {
+        mid_str = req->getParam("model_id")->value();
+        model_id = mid_str.c_str();
+    } else if (s_http_select_len > 0) {
+        // Try JSON body
+        JsonDocument jbody;
+        if (!deserializeJson(jbody, s_http_select_buf, s_http_select_len)) {
+            const char* jid = jbody["model_id"] | "";
+            if (jid && jid[0]) { mid_str = jid; model_id = mid_str.c_str(); }
+        }
+    }
+
+    if (!model_id || model_id[0] == '\0') {
+        sendJson(req, 400, R"({"ok":false,"message":"model_id required"})");
+        return;
+    }
+
+    bool ok = runtime_manager_model_select(model_id);
+    char active_id[MODEL_ID_MAX_LEN] = "";
+    runtime_manager_active_model_id(active_id, sizeof(active_id));
+
+    JsonDocument doc;
+    doc["ok"]              = ok;
+    doc["model_id"]        = model_id;
+    doc["active_model_id"] = active_id[0] ? active_id : nullptr;
+    doc["backend"]         = runtime_manager_backend_name();
+    doc["model_info"]      = runtime_manager_model_info();
+    if (!ok) doc["message"] = "Model not found or load failed";
+    char buf[256];
+    serializeJson(doc, buf);
+    sendJson(req, ok ? 200 : 422, buf);
+}
+
+// -----------------------------------------------------------
+// DELETE /models/<id>  — remove a catalog model by id (T5-FW)
+// -----------------------------------------------------------
+static void handle_delete_model_by_id(AsyncWebServerRequest* req) {
+    const String& id_str = req->pathArg(0);
+    const char* model_id = id_str.c_str();
+
+    if (!model_id || model_id[0] == '\0') {
+        sendJson(req, 400, R"({"ok":false,"message":"model_id required in path"})");
+        return;
+    }
+
+    // If the model to delete is currently active, reset runtime first
+    char active_id[MODEL_ID_MAX_LEN] = "";
+    runtime_manager_active_model_id(active_id, sizeof(active_id));
+    if (active_id[0] && strcmp(active_id, model_id) == 0) {
+        runtime_manager_remove_active_model();
+    }
+
+    bool ok = model_store_remove(model_id);
+    if (!ok) {
+        sendJson(req, 404, R"({"ok":false,"message":"Model not found"})");
+        return;
+    }
+
+    JsonDocument doc;
+    doc["ok"]       = true;
+    doc["message"]  = "Model deleted";
+    doc["model_id"] = model_id;
+    char buf[128];
+    serializeJson(doc, buf);
+    sendJson(req, 200, buf);
+}
+
+// -----------------------------------------------------------
 void http_server_start() {
     server.on("/",       HTTP_GET,    handle_root);
     server.on("/status", HTTP_GET,    handle_status);
     server.on("/model",  HTTP_DELETE, handle_delete_model);
+
+    // T5-FW catalog routes
+    server.on("/models",        HTTP_GET,    handle_get_models);
+    server.on("/models/select", HTTP_POST,
+              handle_post_models_select, nullptr, handle_select_body_http);
+    server.on("^\\/models\\/(.+)$", HTTP_DELETE, handle_delete_model_by_id);
 
     // Upload endpoint: pass the request handler, file (multipart) handler,
     // AND the body handler. The body handler fires for non-multipart

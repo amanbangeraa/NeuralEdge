@@ -13,6 +13,7 @@ const TEMPLATES = [
   { id: 'keyword_spotting',      label: 'Keyword Spotting',      icon: '🎙️', desc: 'Wake word and command detection' },
   { id: 'industrial_monitoring', label: 'Industrial Monitoring', icon: '🏭', desc: 'Anomaly detection for machinery' },
   { id: 'vision',                label: 'Vision Pipeline',       icon: '👁️', desc: 'Custom vision classification' },
+  { id: 'thermal_webui',         label: 'Thermal Detection UI',   icon: '🔥', desc: 'Flask Web UI for thermal image FPGA offload' },
   { id: 'blank',                 label: 'Blank Project',         icon: '📄', desc: 'Start from scratch' },
 ];
 

@@ -58,6 +58,8 @@ struct FpgaNpuCommand {
 
 void fpga_offload_init();
 bool fpga_offload_ready();
+// Performs a packet-level FPGA ping; unlike ready(), this checks liveness.
+bool fpga_offload_link_ready();
 void fpga_offload_flush_rx();
 
 void fpga_offload_build_packet(const FpgaNpuCommand& cmd,

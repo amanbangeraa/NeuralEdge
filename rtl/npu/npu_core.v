@@ -213,13 +213,35 @@ module npu_core #(
 
     // ========================================================================
     // Weight BRAM (int8, dual-port: ext write / internal read)
+    // Banked at 32K entries per bank to avoid RAMB36 depth cascades.
     // ========================================================================
-    (* ram_style = "block" *)
-    reg [7:0] wt_mem [0:(1<<WT_AW)-1];
-    reg [7:0] wt_rdata;
+    localparam WT_BANK_AW = 15;
+    localparam WT_BANKS   = (1 << (WT_AW - WT_BANK_AW));
+
+    wire [WT_BANK_AW-1:0] wt_waddr_bank = wt_waddr[WT_BANK_AW-1:0];
+    wire [WT_BANK_AW-1:0] wt_raddr_bank = wt_raddr[WT_BANK_AW-1:0];
+    wire [WT_AW-WT_BANK_AW-1:0] wt_wbank = wt_waddr[WT_AW-1:WT_BANK_AW];
+    wire [WT_AW-WT_BANK_AW-1:0] wt_rbank = wt_raddr[WT_AW-1:WT_BANK_AW];
+
+    reg [WT_AW-WT_BANK_AW-1:0] wt_rbank_q;
+    reg [7:0] wt_bank_rdata [0:WT_BANKS-1];
+    wire [7:0] wt_rdata = wt_bank_rdata[wt_rbank_q];
+
+    genvar wt_b;
+    generate
+        for (wt_b = 0; wt_b < WT_BANKS; wt_b = wt_b + 1) begin : g_wt_mem
+            (* ram_style = "block" *)
+            reg [7:0] mem [0:(1<<WT_BANK_AW)-1];
+            always @(posedge clk) begin
+                if (wt_wen && (wt_wbank == wt_b[WT_AW-WT_BANK_AW-1:0]))
+                    mem[wt_waddr_bank] <= wt_wdata;
+                wt_bank_rdata[wt_b] <= mem[wt_raddr_bank];
+            end
+        end
+    endgenerate
+
     always @(posedge clk) begin
-        if (wt_wen) wt_mem[wt_waddr] <= wt_wdata;
-        wt_rdata <= wt_mem[wt_raddr];
+        wt_rbank_q <= wt_rbank;
     end
 
     // ========================================================================
@@ -236,13 +258,35 @@ module npu_core #(
 
     // ========================================================================
     // Input BRAM (int8, dual-port: ext write / internal read)
+    // Banked at 32K entries per bank to avoid RAMB36 depth cascades.
     // ========================================================================
-    (* ram_style = "block" *)
-    reg [7:0] in_mem [0:(1<<IN_AW)-1];
-    reg [7:0] in_rdata;
+    localparam IN_BANK_AW = 15;
+    localparam IN_BANKS   = (1 << (IN_AW - IN_BANK_AW));
+
+    wire [IN_BANK_AW-1:0] in_waddr_bank = in_waddr[IN_BANK_AW-1:0];
+    wire [IN_BANK_AW-1:0] in_raddr_bank = in_raddr[IN_BANK_AW-1:0];
+    wire [IN_AW-IN_BANK_AW-1:0] in_wbank = in_waddr[IN_AW-1:IN_BANK_AW];
+    wire [IN_AW-IN_BANK_AW-1:0] in_rbank = in_raddr[IN_AW-1:IN_BANK_AW];
+
+    reg [IN_AW-IN_BANK_AW-1:0] in_rbank_q;
+    reg [7:0] in_bank_rdata [0:IN_BANKS-1];
+    wire [7:0] in_rdata = in_bank_rdata[in_rbank_q];
+
+    genvar in_b;
+    generate
+        for (in_b = 0; in_b < IN_BANKS; in_b = in_b + 1) begin : g_in_mem
+            (* ram_style = "block" *)
+            reg [7:0] mem [0:(1<<IN_BANK_AW)-1];
+            always @(posedge clk) begin
+                if (in_wen && (in_wbank == in_b[IN_AW-IN_BANK_AW-1:0]))
+                    mem[in_waddr_bank] <= in_wdata;
+                in_bank_rdata[in_b] <= mem[in_raddr_bank];
+            end
+        end
+    endgenerate
+
     always @(posedge clk) begin
-        if (in_wen) in_mem[in_waddr] <= in_wdata;
-        in_rdata <= in_mem[in_raddr];
+        in_rbank_q <= in_rbank;
     end
 
     // ========================================================================

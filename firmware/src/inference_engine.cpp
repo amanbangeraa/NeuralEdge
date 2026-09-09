@@ -15,17 +15,14 @@
 
 #include "inference_engine.h"
 #include "config.h"
-#include "fpga_accel.h"
 #include "fpga_offload.h"
 #include "tflite_graph.h"
 #include "model_descriptor.h"
+#include "model_scratch.h"
 
 #include <Arduino.h>
 #include <LittleFS.h>
 
-// ============================================================
-//  Active-backend state (shared by both backends)
-// ============================================================
 namespace {
     InferenceBackendId s_active = BACKEND_NONE;
     char s_model_info[256] = "No model loaded";
@@ -71,6 +68,28 @@ namespace tflite_backend {
 
     static char s_tflite_info[256] = "No model loaded";
 
+    // Lazy tensor-arena allocator. The arena is only needed when the TFLite
+    // backend is actually selected (load), so it must not be allocated eagerly
+    // at boot — on no-PSRAM boards an eager 48 KB arena fragments the heap and
+    // blocks the NPU-offload model buffer allocation.
+    static bool ensure_arena() {
+        if (s_tensor_arena) return true;
+        s_tensor_arena = static_cast<uint8_t*>(ps_malloc(TENSOR_ARENA_SIZE));
+        if (!s_tensor_arena) {
+            s_tensor_arena = static_cast<uint8_t*>(malloc(TENSOR_ARENA_SIZE));
+        }
+        if (!s_tensor_arena) {
+            Serial.printf("[TFLITE] OOM — cannot allocate %u B arena\n",
+                          (unsigned)TENSOR_ARENA_SIZE);
+            return false;
+        }
+        memset(s_tensor_arena, 0, TENSOR_ARENA_SIZE);
+        return true;
+    }
+
+    // Forward declaration for reset() used in load()
+    void reset();
+
     static void build_tflite_info() {
         if (!s_interp) { snprintf(s_tflite_info, sizeof(s_tflite_info),
                                   "No model loaded"); return; }
@@ -99,16 +118,10 @@ namespace tflite_backend {
     }
 
     void init() {
-        if (!s_tensor_arena) {
-            s_tensor_arena = static_cast<uint8_t*>(
-                ps_malloc ? ps_malloc(TENSOR_ARENA_SIZE) : malloc(TENSOR_ARENA_SIZE));
-            if (!s_tensor_arena) {
-                Serial.printf("[TFLITE] OOM — cannot allocate %u B arena\n",
-                              (unsigned)TENSOR_ARENA_SIZE);
-                return;
-            }
-            memset(s_tensor_arena, 0, TENSOR_ARENA_SIZE);
-        }
+        // The tensor arena is now allocated lazily in load() (see ensure_arena)
+        // so it is not held eagerly at boot — on no-PSRAM boards a 48 KB arena
+        // allocated up front fragments the heap and blocks the NPU-offload model
+        // buffer allocation. init() only registers the op resolver.
         s_resolver.AddFullyConnected();
         s_resolver.AddConv2D();
         s_resolver.AddDepthwiseConv2D();
@@ -138,24 +151,39 @@ namespace tflite_backend {
                           (unsigned)s_model_size, (unsigned)MODEL_MAX_BYTES);
             f.close(); return false;
         }
-        s_model_buf = (uint8_t*)(ps_malloc ? ps_malloc(s_model_size)
-                                           : malloc(s_model_size));
-        if (!s_model_buf) { f.close(); return false; }
+        // Use the persistent model-scratch region (reserved at boot before heap
+        // fragmentation — see model_scratch.h) instead of a per-select malloc:
+        // on no-PSRAM boards the fragmented heap can no longer provide a
+        // contiguous buffer >= the model size once WiFi/HTTP are up.
+        if (s_model_size > model_scratch_capacity()) {
+            Serial.printf("[TFLITE] model %u B exceeds scratch capacity %u B\n",
+                          (unsigned)s_model_size, (unsigned)model_scratch_capacity());
+            f.close(); return false;
+        }
+        s_model_buf = model_scratch_buf();
 
         size_t rd = f.read(s_model_buf, s_model_size);
         f.close();
-        if (rd != s_model_size) { free(s_model_buf); s_model_buf=nullptr; return false; }
+        // s_model_buf is the persistent scratch region — never free() it, just
+        // release the reference on failure.
+        if (rd != s_model_size) { s_model_buf=nullptr; return false; }
 
         s_model = tflite::GetModel(s_model_buf);
         if (s_model->version() != TFLITE_SCHEMA_VERSION) {
             Serial.printf("[TFLITE] schema mismatch\n");
-            free(s_model_buf); s_model_buf=nullptr; return false;
+            s_model_buf=nullptr; return false;
+        }
+        // Allocate the tensor arena only now, once we are committed to the
+        // TFLite backend, so we don't fragment the heap for the NPU-offload path.
+        if (!ensure_arena()) {
+            s_model_buf=nullptr;
+            return false;
         }
         s_interp = new tflite::MicroInterpreter(
             s_model, s_resolver, s_tensor_arena, TENSOR_ARENA_SIZE, &s_error_reporter);
         if (s_interp->AllocateTensors() != kTfLiteOk) {
             Serial.println("[TFLITE] AllocateTensors failed");
-            delete s_interp; s_interp=nullptr; free(s_model_buf); s_model_buf=nullptr;
+            delete s_interp; s_interp=nullptr; s_model_buf=nullptr;
             return false;
         }
         s_model_ready = true;
@@ -229,7 +257,12 @@ namespace tflite_backend {
     void reset() {
         s_model_ready = false;
         if (s_interp) { delete s_interp; s_interp = nullptr; }
-        if (s_model_buf) { free(s_model_buf); s_model_buf = nullptr; }
+        // s_model_buf points into the persistent model-scratch region — it is
+        // never freed here (see model_scratch.h); just release the reference.
+        s_model_buf = nullptr;
+        // Free the tensor arena too so a later NPU-offload selection gets the
+        // heap back (the arena is lazily reallocated in load() if needed).
+        if (s_tensor_arena) { free(s_tensor_arena); s_tensor_arena = nullptr; }
         s_model = nullptr;
         snprintf(s_tflite_info, sizeof(s_tflite_info), "No model loaded");
     }
@@ -254,12 +287,20 @@ namespace fpga_offload_backend {
             s_loaded = false;
         }
         snprintf(s_info, sizeof(s_info), "No model loaded");
-        if (!fpga_offload_ready()) {
+        // Use link_ready() (retries SPI init) rather than ready() (cached
+        // boot-time flag) so a transient early-boot SPI race doesn't
+        // permanently skip the NPU offload path.
+        if (!fpga_offload_link_ready()) {
             Serial.println("[FPGA-OFL] FPGA link not ready");
             return false;
         }
 
         if (!tflite_graph_load(path, &s_graph)) {
+            // tflite_graph_load may have allocated graph.buf before failing;
+            // free it so the TFLite fallback (inference_engine_load) gets the
+            // heap back — otherwise the buffer is leaked on every failed
+            // offload attempt and starves the fallback path.
+            tflite_graph_free(&s_graph);
             Serial.println("[FPGA-OFL] Graph parse failed");
             return false;
         }
@@ -277,6 +318,10 @@ namespace fpga_offload_backend {
         InferenceResult res{};
         if (!s_loaded) {
             snprintf(res.error_msg, sizeof(res.error_msg), "No NPU model loaded");
+            return res;
+        }
+        if (!fpga_offload_link_ready()) {
+            snprintf(res.error_msg, sizeof(res.error_msg), "FPGA unavailable");
             return res;
         }
 
@@ -300,7 +345,7 @@ namespace fpga_offload_backend {
         return res;
     }
 
-    bool ready() { return s_loaded && fpga_offload_ready(); }
+    bool ready() { return s_loaded && fpga_offload_link_ready(); }
     const char* info() { return s_info; }
 
     void reset() {
@@ -313,11 +358,13 @@ namespace fpga_offload_backend {
 } // namespace fpga_offload_backend
 
 // ============================================================
-//  FPGA backend
+//  FPGA legacy descriptor backend
+//  Now routes through the SPI offload path instead of UART.
+//  Sends a single GEMM command with the descriptor's input vector,
+//  then reads back the 1-byte class index via FPGA_OP_ARGMAX.
 // ============================================================
 namespace fpga_backend {
     void init() {
-        fpga_accel_init();
         fpga_offload_init();
     }
 
@@ -343,13 +390,11 @@ namespace fpga_backend {
             snprintf(res.error_msg, sizeof(res.error_msg), "No FPGA descriptor loaded");
             return res;
         }
-        if (!fpga_accel_ready()) {
-            snprintf(res.error_msg, sizeof(res.error_msg), "FPGA UART not initialised");
+        if (!fpga_offload_ready()) {
+            snprintf(res.error_msg, sizeof(res.error_msg), "FPGA SPI not ready");
             return res;
         }
 
-        // The HTTP layer sends float32 input (input_size values).
-        // Quantize each to uint8 per the descriptor, then stream to FPGA.
         size_t n = s_descriptor.input_size;
         if (input_len != n * sizeof(float)) {
             snprintf(res.error_msg, sizeof(res.error_msg),
@@ -358,6 +403,7 @@ namespace fpga_backend {
             return res;
         }
 
+        // Quantize float32 inputs to uint8
         const float* floats = (const float*)input_data;
         uint8_t* bytes = (uint8_t*)malloc(n);
         if (!bytes) {
@@ -367,38 +413,57 @@ namespace fpga_backend {
         for (size_t i = 0; i < n; i++)
             bytes[i] = descriptor_quantize(&s_descriptor, floats[i]);
 
-        // Flush any stray RX bytes so we read a fresh response.
-        fpga_accel_flush_rx();
+        // Send as raw input stream (weights baked in FPGA bitstream),
+        // read back 1-byte class result via ARGMAX op.
+        FpgaNpuCommand cmd{};
+        cmd.op           = FPGA_OP_GEMM;
+        cmd.flags        = FPGA_FLAG_USE_CACHED_WEIGHTS | FPGA_FLAG_STREAM_INPUT | FPGA_FLAG_STREAM_OUTPUT;
+        cmd.M            = s_descriptor.num_classes;
+        cmd.N            = 1;
+        cmd.K            = (uint32_t)n;
+        cmd.in_act_bytes = (uint32_t)n;
+        cmd.out_act_bytes= s_descriptor.num_classes;
+
+        uint8_t out_classes = (uint8_t)s_descriptor.num_classes;
+        uint8_t* out_buf = (uint8_t*)malloc(out_classes);
+        if (!out_buf) {
+            free(bytes);
+            snprintf(res.error_msg, sizeof(res.error_msg), "OOM output buffer");
+            return res;
+        }
 
         uint32_t t0 = micros();
-        bool sent = fpga_accel_send_input(bytes, n);
+        bool ok = fpga_offload_run_layer(cmd,
+                                         nullptr, 0,
+                                         bytes,   n,
+                                         out_buf, out_classes,
+                                         FPGA_RESPONSE_TIMEOUT_MS);
         free(bytes);
-        if (!sent) {
-            snprintf(res.error_msg, sizeof(res.error_msg), "FPGA send failed");
+        res.latency_us = micros() - t0;
+
+        if (!ok) {
+            free(out_buf);
+            snprintf(res.error_msg, sizeof(res.error_msg), "FPGA inference failed");
             return res;
         }
 
         uint8_t class_id = 0;
-        if (!fpga_accel_read_class(&class_id, FPGA_RESPONSE_TIMEOUT_MS)) {
-            snprintf(res.error_msg, sizeof(res.error_msg),
-                     "FPGA no response (timeout %u ms)", FPGA_RESPONSE_TIMEOUT_MS);
-            return res;
+        for (uint8_t i = 1; i < out_classes; i++) {
+            if (out_buf[i] > out_buf[class_id]) class_id = i;
         }
-        res.latency_us = micros() - t0;
+        free(out_buf);
 
-        res.ok        = true;
-        res.class_id  = class_id;
-        // The FPGA returns only a 1-byte class index — no confidence or
-        // raw output vector. Leave those empty for the FPGA backend.
+        res.ok          = true;
+        res.class_id    = class_id;
         res.confidence  = 0.0f;
         res.raw_outputs = nullptr;
         res.num_outputs = 0;
         strncpy(res.label, descriptor_label(&s_descriptor, class_id),
-                 sizeof(res.label) - 1);
+                sizeof(res.label) - 1);
         return res;
     }
 
-    bool ready() { return s_descriptor_ready && fpga_accel_ready(); }
+    bool ready() { return s_descriptor_ready && fpga_offload_ready(); }
     const char* info() { return s_model_info; }
 
     void reset() {
@@ -428,8 +493,11 @@ bool inference_engine_load(const char* path) {
 #endif
     s_active = BACKEND_NONE;
 
-    // If FPGA link is up, prefer the NPU offload backend
-    if (fpga_offload_ready()) {
+    // If FPGA link is up, prefer the NPU offload backend. link_ready()
+    // retries SPI init instead of trusting the cached boot-time flag, so
+    // a transient early-boot SPI race can't permanently skip offload and
+    // starve the heap with a TFLite fallback malloc.
+    if (fpga_offload_link_ready()) {
         if (fpga_offload_backend::load(path)) {
             fpga_backend::reset();
 #ifdef ESP32_ENABLE_TFLITE
@@ -526,7 +594,7 @@ const char* inference_engine_backend_name() {
 const char* inference_engine_model_info() { return s_model_info; }
 
 bool inference_engine_fpga_link_ready() {
-    return fpga_accel_ready() || fpga_offload_ready();
+    return fpga_offload_link_ready();
 }
 
 void inference_engine_reset() {

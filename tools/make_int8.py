@@ -1,6 +1,13 @@
 """
-tools/make_int8.py — Convert models/model_mlp.pt to full-int8 TFLite via PyTorch weights.
-Usage: python tools/make_int8.py
+tools/make_int8.py — DEPRECATED (Stage 1 / T3).
+
+Historical converter from models/model_mlp.pt to full-int8 TFLite. Its Keras
+re-implementation (784 -> 64 -> 32 -> 10) does not match the PyTorch source
+(784 -> 128 -> 64 -> 10), so the weight copy crashes and no valid artifact is
+produced. Use instead:
+    python host/host.py train --model mlp
+    python host/host.py export --model mlp --quantize
+See plans/multi_model_npu_stage1.md (T3). Kept for reference only.
 """
 import os
 os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
